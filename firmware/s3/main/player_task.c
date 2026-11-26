@@ -1,14 +1,17 @@
-// Player task: INDEX.BIN -> tune -> exact seek -> MP3 frames -> esp_audio_codec -> I2S, driven by a command queue
+// Player task: INDEX.BIN -> tune -> exact seek -> MP3 frames -> esp_audio_codec -> output (audio_out: the jack, or
+// the Bluetooth speaker through the ESP32), driven by a command queue
 // (tap, knob seek, tune change). The decisions (index checks, seek maths, which decoded samples to keep, player
 // state, fades) are in components/logic (host-tested); this file only moves bytes between file, decoder and driver.
 // The loop never stops: while paused or after the end it writes silence, which keeps the DAC clocked and means a
-// stall in this task is always visible as an underrun.
+// stall in this task is always visible as an underrun. On the speaker, pause/seek/tune change cut the ESP32's buffer
+// (about 0.3 s) instead of ramping, so they take effect at once; a pause steps back by what was cut.
 #include "player_task.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "audio_out.h"
 #include "bsp/bsp.h"
 #include "decoder/impl/esp_mp3_dec.h"
 #include "esp_heap_caps.h"
@@ -25,7 +28,7 @@ static const char *TAG = "player";
 #define PLAYER_CORE       1
 #define READ_CHUNK        4096
 #define MAX_FRAME_SAMPLES 1152
-#define SILENCE_SAMPLES   480          // silence written per loop while paused/ended (15 ms at 32 kHz)
+#define SILENCE_SAMPLES   480          // silence written per loop while paused/ended (11 ms at 44.1 kHz)
 #define CMD_QUEUE_LEN     16
 #define INDEX_PATH        BSP_TUNES_PATH "/INDEX.BIN"
 
@@ -60,7 +63,7 @@ static frame_gate_t s_gate;
 static int16_t s_last_out;      // last sample written (before gain); the fade-out ramp starts here
 static uint32_t s_fade_done = FADE_SAMPLES;
 static unsigned s_decode_errors, s_preroll_errors, s_frames;
-static uint32_t s_rate;         // I2S rate (all tunes must share it)
+static uint32_t s_rate;         // output rate (all tunes must share it)
 static bool s_resume;
 static uint32_t s_resume_id, s_resume_ms;
 
@@ -241,21 +244,35 @@ static void out_write(int16_t *pcm, uint32_t n)
         return;
     }
     fade_in(pcm, n, &s_fade_done);
-    if (bsp_audio_write_mono(pcm, n) != ESP_OK) {
+    if (!audio_out_write(pcm, n)) {
         player_fail(&s_pl);
     }
     s_last_out = pcm[n - 1];
 }
 
 // Before audio stops or jumps: ramp from the last sample to silence, and fade in whatever comes next.
-static void out_break(void)
+// On the speaker: cut = drop its buffer now (it fades out); else (end of tune) let it play out. Returns the samples
+// that were cut unplayed (0 on the jack).
+static uint32_t out_break(bool cut)
 {
-    if (s_last_out) {
+    if (audio_out_on_speaker()) {
+        uint32_t dropped = 0;
+        if (cut) {
+            dropped = audio_out_cut();
+        } else {
+            audio_out_drain();
+        }
+        s_last_out = 0;
+        s_fade_done = 0;
+        return dropped;
+    }
+    if (s_last_out) {   // jack: the ramp goes straight to I2S
         fade_ramp_to_zero(s_last_out, s_ramp, FADE_SAMPLES);
         bsp_audio_write_mono(s_ramp, FADE_SAMPLES);
         s_last_out = 0;
     }
     s_fade_done = 0;
+    return 0;
 }
 
 // ---- seeking and tunes --------------------------------------------------------------------------------------
@@ -336,10 +353,14 @@ static void handle(const cmd_t *c)
             s_fade_done = 0;
             ESP_LOGI(TAG, "restart from %s (tap)", log_time(a, sizeof(a), tune_ms(s_pl.position)));
         } else if (s_pl.state == PLAYER_PLAYING || s_pl.state == PLAYER_PAUSED) {
+            uint32_t dropped = 0;
             if (s_pl.state == PLAYER_PLAYING) {
-                out_break();
+                dropped = out_break(true);
             } else {
                 s_fade_done = 0;
+            }
+            if (dropped) {   // speaker: resume from what was actually heard, not from what was decoded
+                jump_to(s_pl.position > dropped ? s_pl.position - dropped : 0);
             }
             player_toggle(&s_pl);
             ESP_LOGI(TAG, "%s at %s (tap)", s_pl.state == PLAYER_PAUSED ? "paused" : "resumed",
@@ -353,7 +374,7 @@ static void handle(const cmd_t *c)
         uint32_t from = s_pl.position;
         uint32_t to = seek_target(from, c->arg, s_tune.sample_rate, s_tune.total_samples);
         if (s_pl.state == PLAYER_PLAYING) {
-            out_break();
+            out_break(true);
         }
         if (jump_to(to)) {
             ESP_LOGI(TAG, "seek %+d click(s): %s -> %s (sample %u, %s)", (int)c->arg, log_time(a, sizeof(a), tune_ms(from)),
@@ -373,7 +394,7 @@ static void handle(const cmd_t *c)
         want = want < 0 ? 0 : want >= sp.count ? sp.count - 1 : want;
         uint32_t from = s_pl.position;
         if (s_pl.state == PLAYER_PLAYING) {
-            out_break();
+            out_break(true);
         }
         if (!jump_to(speed_start(&s_tune, (uint8_t)want))) {
             break;
@@ -394,7 +415,7 @@ static void handle(const cmd_t *c)
             break;
         }
         if (s_pl.state == PLAYER_PLAYING) {
-            out_break();
+            out_break(true);
         }
         ESP_LOGI(TAG, "tune chosen from the list: %d", (int)c->arg + 1);
         open_tune_at((uint16_t)c->arg, UINT32_MAX, false);
@@ -409,7 +430,7 @@ static void step(void)
 {
     char a[24];
     if (s_pl.state != PLAYER_PLAYING) {
-        bsp_audio_write_silence(SILENCE_SAMPLES);
+        audio_out_silence(SILENCE_SAMPLES);
         return;
     }
     uint32_t flen;
@@ -445,7 +466,7 @@ static void step(void)
     uint32_t keep = player_accept(&s_pl, frame_gate_next(&s_gate, samples, &first));
     out_write(s_pcm + first, keep);
     if (s_pl.state == PLAYER_ENDED) {
-        out_break();
+        out_break(false);
         char b[24];
         ESP_LOGI(TAG, "ended at %s: %u frames, underruns %u, decode errors %u (pre-roll %u). Tap to play again",
                  log_time(b, sizeof(b), tune_ms(s_pl.position)), s_frames, (unsigned)s_pl.underruns_seen,
@@ -470,7 +491,7 @@ static void player_task(void *arg)
         vTaskSuspend(NULL);
     }
     s_rate = s_tune.sample_rate;
-    if (bsp_audio_init(s_rate) != ESP_OK || bsp_audio_start() != ESP_OK) {
+    if (!audio_out_init(s_rate)) {
         status_error("audio init failed");
         vTaskSuspend(NULL);
     }
@@ -495,7 +516,7 @@ static void player_task(void *arg)
             handle(&c);
         }
         step();
-        for (uint32_t n = player_new_underruns(&s_pl, bsp_audio_underruns()); n; n--) {
+        for (uint32_t n = player_new_underruns(&s_pl, audio_out_underruns()); n; n--) {
             char a[24];
             ESP_LOGW(TAG, "UNDERRUN #%u at %s", (unsigned)(s_pl.underruns_seen - n + 1),
                      log_time(a, sizeof(a), tune_ms(s_pl.position)));

@@ -1,4 +1,5 @@
-// UART link to the S3 (logic/chip_link.h): ping, echo, baud change, stats. Falls back to the boot rate after
+// UART link to the S3 (logic/chip_link.h): ping, echo, baud change, stats; audio ('A', 'F', 'D') into the Bluetooth
+// buffer (bt_source.c), and a status frame every CHIP_LINK_STATUS_MS. Falls back to the boot rate after
 // CHIP_LINK_FALLBACK_MS without a good frame at another rate. Runs in its own task.
 #include <string.h>
 
@@ -10,6 +11,7 @@
 #include "freertos/task.h"
 #include "logic/chip_link.h"
 #include "logic/link.h"
+#include "bt_source.h"
 #include "link.h"
 #include "pins.h"
 
@@ -119,6 +121,22 @@ static void handle(const link_frame_t *f)
     case 'E':
         send('e', f->payload, f->len);
         break;
+    case 'A':
+        if (f->len >= 4) {
+            static int16_t pcm[CHIP_LINK_AUDIO_MAX_SAMPLES];   // payload is not 2-byte aligned: copy out
+            uint32_t n = (f->len - 4) / 2;
+            memcpy(pcm, f->payload + 4, n * 2);
+            bt_audio_write(link_get_u32(f->payload), pcm, n);
+        }
+        break;
+    case 'F':
+        if (f->len >= 4) {
+            bt_audio_flush(link_get_u32(f->payload));
+        }
+        break;
+    case 'D':
+        bt_audio_drain();
+        break;
     case 'R':
         if (f->len >= 4) {
             uint32_t baud = link_get_u32(f->payload);
@@ -141,14 +159,28 @@ static void handle(const link_frame_t *f)
     }
 }
 
+static void send_status(void)
+{
+    chip_link_status_t st;
+    uint8_t p[CHIP_LINK_STATUS_BYTES];
+    bt_status(&st);
+    chip_link_status_pack(&st, p);
+    send('s', p, sizeof p);
+}
+
 static void link_task(void *arg)
 {
     (void)arg;
     static uint8_t in[256];
-    int64_t last_good_us = esp_timer_get_time();
+    int64_t last_good_us = esp_timer_get_time(), last_status_us = 0;
     for (;;) {
         drain_events();
-        int n = read_some(in, sizeof in, 50);
+        int64_t now = esp_timer_get_time();
+        if (now - last_status_us >= (int64_t)CHIP_LINK_STATUS_MS * 1000) {
+            send_status();
+            last_status_us = now;
+        }
+        int n = read_some(in, sizeof in, 5);
         size_t off = 0;
         while (n > 0 && off < (size_t)n) {
             size_t used;

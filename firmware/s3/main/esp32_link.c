@@ -1,14 +1,19 @@
-// UART link to the ESP32-U4WDH (protocol: logic/chip_link.h). Step 1 of the Bluetooth speaker work: a one-off test
-// at boot that proves the link and finds a baud rate that works. It pings the ESP32 at the boot rate; if that
-// answers, it echoes TEST_FRAMES test frames at each rate in RATES and logs the error counts from both sides, then
-// goes back to the boot rate. It runs in its own task and does not touch the player.
+// UART link to the ESP32-U4WDH (protocol: logic/chip_link.h), which sends our audio to a Bluetooth speaker.
+//
+// Link task: pings the ESP32 at the boot rate, moves both chips to CHIP_LINK_BAUD_RUN, checks the line with a short
+// echo test, then reads status frames and pings as a keep-alive. If nothing arrives for LINK_LOST_MS (e.g. the ESP32
+// was reset or reflashed) it goes back to the boot rate and starts over.
+// Audio (player task only, through audio_out.c): esp32_link_audio_write numbers every sample and sends 'A' frames
+// while chip_link_audio_room allows, waiting for status frames otherwise.
+#include "esp32_link.h"
+
 #include <string.h>
 
 #include "bsp/bsp.h"
-#include "esp32_link.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "logic/chip_link.h"
 #include "logic/link.h"
@@ -16,21 +21,37 @@
 static const char *TAG = "esp32";
 
 #define TASK_STACK    4096
-#define TASK_PRIO     3
-#define START_DELAY   3000      // ms after boot, so the boot log comes first
+#define TASK_PRIO     6         // above the player (5): status frames must keep flowing while it waits on them
 #define REPLY_MS      300
 #define ECHO_MS       100
-#define TEST_FRAMES   500
-#define TEST_SIZE     1024      // payload bytes per echo frame (0.5 MB each way per rate)
+#define ECHO_FRAMES   20        // line check after each rate change (20 KB each way, ~0.2 s)
+#define ECHO_SIZE     1024
+#define LINK_LOST_MS  1000      // no frame at all for this long: the ESP32 is gone or restarted
+#define STATUS_MAX_MS 300       // status older than this: not streaming
+#define STALL_MS      500       // no room for this long while "streaming": give up on the speaker
+#define RETRY_MS      2000
 
-static const uint32_t RATES[] = {1000000, 2000000, 3000000};
-
+// ---- link task state -----------------------------------------------------------------------------------------
 static uint8_t s_rxbuf[LINK_OVERHEAD + CHIP_LINK_MAX_PAYLOAD];
 static uint8_t s_txbuf[LINK_OVERHEAD + CHIP_LINK_MAX_PAYLOAD];
 static uint8_t s_payload[CHIP_LINK_MAX_PAYLOAD];
 static uint8_t s_in[256];
 static size_t s_in_n, s_in_off;   // bytes read but not yet fed to s_rx
 static link_rx_t s_rx;
+
+// ---- shared (link task writes, player task reads) -------------------------------------------------------------
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static chip_link_status_t s_st;
+static int64_t s_st_us;             // when s_st arrived
+static bool s_up;                   // handshake done, link at the run rate
+static uint32_t s_underruns;        // ESP32 underruns, summed over ESP32 restarts (monotonic)
+static uint32_t s_underruns_last;   // last raw value from the ESP32
+static SemaphoreHandle_t s_status_sem;
+
+// ---- audio writer state (player task only) --------------------------------------------------------------------
+static uint32_t s_sent;   // index of the next sample we send
+static uint8_t s_audio_frame[LINK_OVERHEAD + CHIP_LINK_MAX_PAYLOAD];
+static uint8_t s_audio_payload[CHIP_LINK_MAX_PAYLOAD];
 
 static void rx_reset(void)
 {
@@ -73,7 +94,7 @@ static bool wait_frame(link_frame_t *f, int timeout_ms)
     }
 }
 
-// Waits for a frame of this type (others are skipped).
+// Waits for a frame of this type (others are skipped; the ESP32 sends status frames all the time).
 static bool wait_type(uint8_t type, link_frame_t *f, int timeout_ms)
 {
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
@@ -88,13 +109,12 @@ static bool wait_type(uint8_t type, link_frame_t *f, int timeout_ms)
     }
 }
 
-static bool ping(uint32_t *version, uint32_t *uptime_ms, uint32_t *baud)
+static bool ping(uint32_t *version, uint32_t *baud)
 {
     for (int attempt = 0; attempt < 3; attempt++) {
         link_frame_t f;
         if (send('P', NULL, 0) && wait_type('p', &f, REPLY_MS) && f.len >= 12) {
             *version = link_get_u32(f.payload);
-            *uptime_ms = link_get_u32(f.payload + 4);
             *baud = link_get_u32(f.payload + 8);
             return true;
         }
@@ -106,114 +126,222 @@ static bool set_rate(uint32_t baud)
 {
     link_frame_t f;
     if (!send_u32('R', baud) || !wait_type('r', &f, REPLY_MS)) {
-        ESP_LOGW(TAG, "no reply to rate change to %u", (unsigned)baud);
         return false;
     }
     bsp_esp32_set_baud(baud);
     rx_reset();
     vTaskDelay(pdMS_TO_TICKS(20));   // the ESP32 switches right after sending 'r'
-    uint32_t v, up, b;
-    return ping(&v, &up, &b) && b == baud;
+    uint32_t v, b;
+    return ping(&v, &b) && b == baud;
 }
 
-// After a failed rate: the ESP32 falls back to the boot rate by itself (CHIP_LINK_FALLBACK_MS).
-static bool recover(void)
+// Stop-and-wait echo of ECHO_FRAMES test frames; returns how many came back intact.
+static uint32_t echo_check(void)
 {
-    bsp_esp32_set_baud(CHIP_LINK_BAUD_BOOT);
-    rx_reset();
-    vTaskDelay(pdMS_TO_TICKS(CHIP_LINK_FALLBACK_MS + 500));
-    uint32_t v, up, b;
-    bool ok = ping(&v, &up, &b);
-    ESP_LOGI(TAG, "back at %u baud: %s", (unsigned)CHIP_LINK_BAUD_BOOT, ok ? "ESP32 answers" : "ESP32 does not answer");
+    uint32_t ok = 0;
+    for (uint32_t seq = 0; seq < ECHO_FRAMES; seq++) {
+        chip_link_pattern(seq, s_payload, ECHO_SIZE);
+        if (!send('E', s_payload, ECHO_SIZE)) {
+            continue;
+        }
+        link_frame_t f;
+        uint32_t got;
+        if (wait_type('e', &f, ECHO_MS) && chip_link_pattern_ok(f.payload, f.len, &got) && got == seq) {
+            ok++;
+        }
+    }
     return ok;
 }
 
-static void echo_test(uint32_t baud)
+static bool connect(bool quiet)
 {
-    uint32_t ok = 0, bad = 0, lost = 0, late = 0;
-    int64_t t0 = esp_timer_get_time();
-    for (uint32_t seq = 0; seq < TEST_FRAMES; seq++) {
-        chip_link_pattern(seq, s_payload, TEST_SIZE);
-        if (!send('E', s_payload, TEST_SIZE)) {
-            lost++;
-            continue;
+    bsp_esp32_set_baud(CHIP_LINK_BAUD_BOOT);
+    rx_reset();
+    uint32_t version, baud;
+    if (!ping(&version, &baud)) {
+        if (!quiet) {
+            ESP_LOGW(TAG, "no answer at %u baud (factory ESP32 firmware, or a link problem): retrying every %d s",
+                     (unsigned)CHIP_LINK_BAUD_BOOT, RETRY_MS / 1000);
         }
-        for (;;) {
-            link_frame_t f;
-            if (!wait_frame(&f, ECHO_MS)) {
-                lost++;
-                break;
-            }
-            uint32_t got;
-            bool pattern = f.type == 'e' && f.len == TEST_SIZE && chip_link_pattern_ok(f.payload, f.len, &got);
-            if (pattern && got == seq) {
-                ok++;
-                break;
-            }
-            if (pattern && got < seq) {   // echo of a frame we already gave up on: keep waiting for this one
-                late++;
-                continue;
-            }
-            bad++;
-            break;
-        }
+        return false;
     }
-    int64_t us = esp_timer_get_time() - t0;
-    bsp_esp32_stats_t s3 = bsp_esp32_stats();
-    link_frame_t f;
-    uint32_t e[6] = {0};
-    bool have_e = send('T', NULL, 0) && wait_type('t', &f, REPLY_MS) && f.len >= 24;
-    for (int i = 0; have_e && i < 6; i++) {
-        e[i] = link_get_u32(f.payload + 4 * i);
+    if (version != CHIP_LINK_VERSION) {
+        ESP_LOGE(TAG, "ESP32 speaks link version %u, we need %d: flash it (./flash-esp32)", (unsigned)version,
+                 CHIP_LINK_VERSION);
+        return false;
     }
-    ESP_LOGI(TAG, "%u baud: %u/%u echoes ok, %u bad, %u lost, %u late; %u KB/s each way", (unsigned)baud,
-             (unsigned)ok, (unsigned)TEST_FRAMES, (unsigned)bad, (unsigned)lost, (unsigned)late,
-             (unsigned)((uint64_t)ok * TEST_SIZE * 1000 / (us ? us : 1)));
-    ESP_LOGI(TAG, "  S3 rx: bad crc %u, skipped %u, overflows %u, framing errors %u", (unsigned)s_rx.bad_crc,
-             (unsigned)s_rx.skipped, (unsigned)s3.overflows, (unsigned)s3.errors);
-    if (have_e) {
-        ESP_LOGI(TAG, "  ESP32 rx: good %u, bad crc %u, skipped %u, overflows %u, framing errors %u", (unsigned)e[0],
-                 (unsigned)e[1], (unsigned)e[2], (unsigned)e[3], (unsigned)e[4]);
-    } else {
-        ESP_LOGW(TAG, "  ESP32 stats: no reply");
+    if (!set_rate(CHIP_LINK_BAUD_RUN)) {
+        ESP_LOGW(TAG, "rate change to %u failed", (unsigned)CHIP_LINK_BAUD_RUN);
+        return false;   // the ESP32 falls back to the boot rate by itself
+    }
+    uint32_t ok = echo_check();
+    bsp_esp32_stats_t s = bsp_esp32_stats();
+    ESP_LOGI(TAG, "link up at %u baud: echo %u/%u, bad crc %u, overflows %u, framing errors %u",
+             (unsigned)CHIP_LINK_BAUD_RUN, (unsigned)ok, ECHO_FRAMES, (unsigned)s_rx.bad_crc, (unsigned)s.overflows,
+             (unsigned)s.errors);
+    return ok == ECHO_FRAMES;
+}
+
+static const char *speaker_name(uint32_t s)
+{
+    return s == CHIP_LINK_SPEAKER_STREAMING ? "streaming" : s == CHIP_LINK_SPEAKER_CONNECTED ? "connected" : "none";
+}
+
+static void on_status(const chip_link_status_t *st)
+{
+    taskENTER_CRITICAL(&s_lock);
+    uint32_t before = s_st.speaker;
+    s_underruns += st->underruns >= s_underruns_last ? st->underruns - s_underruns_last : st->underruns;
+    s_underruns_last = st->underruns;
+    s_st = *st;
+    s_st_us = esp_timer_get_time();
+    taskEXIT_CRITICAL(&s_lock);
+    xSemaphoreGive(s_status_sem);
+    if (st->speaker != before) {
+        ESP_LOGI(TAG, "speaker: %s", speaker_name(st->speaker));
     }
 }
 
-static void test_task(void *arg)
+// Reads frames until the link goes quiet.
+static void run(void)
+{
+    int64_t last_rx = esp_timer_get_time(), last_ping = 0;
+    for (;;) {
+        int64_t now = esp_timer_get_time();
+        if (now - last_ping >= (int64_t)CHIP_LINK_KEEPALIVE_MS * 1000) {
+            send('P', NULL, 0);
+            last_ping = now;
+        }
+        link_frame_t f;
+        if (wait_frame(&f, CHIP_LINK_STATUS_MS)) {
+            last_rx = esp_timer_get_time();
+            chip_link_status_t st;
+            if (f.type == 's' && chip_link_status_unpack(f.payload, f.len, &st)) {
+                on_status(&st);
+            }
+        } else if (esp_timer_get_time() - last_rx > (int64_t)LINK_LOST_MS * 1000) {
+            return;
+        }
+    }
+}
+
+static void link_task(void *arg)
 {
     (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(START_DELAY));
     if (bsp_esp32_start(CHIP_LINK_BAUD_BOOT) != ESP_OK) {
-        ESP_LOGE(TAG, "UART not started");
+        ESP_LOGE(TAG, "UART not started: no Bluetooth speaker output");
         vTaskDelete(NULL);
     }
-    rx_reset();
-    uint32_t version, uptime, baud;
-    if (!ping(&version, &uptime, &baud)) {
-        ESP_LOGW(TAG, "no answer at %u baud (factory ESP32 firmware, or a link problem): link test skipped",
-                 (unsigned)CHIP_LINK_BAUD_BOOT);
-        vTaskDelete(NULL);
-    }
-    ESP_LOGI(TAG, "ESP32 answers: link version %u, up %u ms, %u baud", (unsigned)version, (unsigned)uptime,
-             (unsigned)baud);
-    for (size_t i = 0; i < sizeof RATES / sizeof RATES[0]; i++) {
-        if (!set_rate(RATES[i])) {
-            ESP_LOGW(TAG, "%u baud: link lost after the switch", (unsigned)RATES[i]);
-            if (!recover()) {
-                break;
-            }
+    bool quiet = false;
+    for (;;) {
+        if (!connect(quiet)) {
+            quiet = true;
+            vTaskDelay(pdMS_TO_TICKS(RETRY_MS));
             continue;
         }
-        echo_test(RATES[i]);
+        taskENTER_CRITICAL(&s_lock);
+        s_up = true;
+        taskEXIT_CRITICAL(&s_lock);
+        run();
+        taskENTER_CRITICAL(&s_lock);
+        s_up = false;
+        s_st.speaker = CHIP_LINK_SPEAKER_NONE;
+        taskEXIT_CRITICAL(&s_lock);
+        ESP_LOGW(TAG, "link lost (nothing from the ESP32 for %d ms): reconnecting", LINK_LOST_MS);
+        quiet = false;
     }
-    if (!set_rate(CHIP_LINK_BAUD_BOOT)) {
-        recover();
-    }
-    ESP_LOGI(TAG, "link test done");
-    vTaskDelete(NULL);
 }
 
 void esp32_link_start(void)
 {
-    xTaskCreate(test_task, "esp32", TASK_STACK, NULL, TASK_PRIO, NULL);
+    s_status_sem = xSemaphoreCreateBinary();
+    xTaskCreate(link_task, "esp32", TASK_STACK, NULL, TASK_PRIO, NULL);
+}
+
+// ---- audio (player task) --------------------------------------------------------------------------------------
+static bool fresh_status(chip_link_status_t *st)
+{
+    taskENTER_CRITICAL(&s_lock);
+    *st = s_st;
+    bool ok = s_up && esp_timer_get_time() - s_st_us < (int64_t)STATUS_MAX_MS * 1000;
+    taskEXIT_CRITICAL(&s_lock);
+    return ok;
+}
+
+bool esp32_link_speaker_ready(void)
+{
+    chip_link_status_t st;
+    return fresh_status(&st) && st.speaker == CHIP_LINK_SPEAKER_STREAMING;
+}
+
+static bool send_audio(uint8_t type, const void *payload, uint32_t len)
+{
+    size_t n = link_encode(type, payload, len, s_audio_frame, sizeof s_audio_frame);
+    return n && bsp_esp32_write(s_audio_frame, n);
+}
+
+bool esp32_link_audio_write(const int16_t *pcm, uint32_t n, uint16_t gain_q15)
+{
+    int64_t stalled_since = 0;
+    while (n) {
+        chip_link_status_t st;
+        if (!fresh_status(&st) || st.speaker != CHIP_LINK_SPEAKER_STREAMING) {
+            return false;
+        }
+        uint32_t room = chip_link_audio_room(s_sent, st.read_index, CHIP_LINK_AUDIO_TARGET);
+        uint32_t k = n < CHIP_LINK_AUDIO_MAX_SAMPLES ? n : CHIP_LINK_AUDIO_MAX_SAMPLES;
+        if (k > room) {
+            k = room;
+        }
+        if (k == 0) {
+            int64_t now = esp_timer_get_time();
+            if (!stalled_since) {
+                stalled_since = now;
+            } else if (now - stalled_since > (int64_t)STALL_MS * 1000) {
+                ESP_LOGW(TAG, "speaker took no audio for %d ms (buffer %u, read %u, sent %u)", STALL_MS,
+                         (unsigned)st.buffered, (unsigned)st.read_index, (unsigned)s_sent);
+                return false;
+            }
+            xSemaphoreTake(s_status_sem, pdMS_TO_TICKS(2 * CHIP_LINK_STATUS_MS));
+            continue;
+        }
+        stalled_since = 0;
+        link_put_u32(s_audio_payload, s_sent);
+        for (uint32_t i = 0; i < k; i++) {
+            int16_t v = (int16_t)(((int32_t)pcm[i] * gain_q15) >> 15);   // as bsp_audio_write_mono
+            s_audio_payload[4 + 2 * i] = (uint8_t)v;
+            s_audio_payload[5 + 2 * i] = (uint8_t)((uint16_t)v >> 8);
+        }
+        if (!send_audio('A', s_audio_payload, 4 + 2 * k)) {
+            return false;
+        }
+        s_sent += k;
+        pcm += k;
+        n -= k;
+    }
+    return true;
+}
+
+uint32_t esp32_link_audio_flush(void)
+{
+    chip_link_status_t st;
+    bool ok = fresh_status(&st);
+    int32_t unplayed = ok ? (int32_t)(s_sent - st.read_index) : 0;
+    uint8_t p[4];
+    link_put_u32(p, s_sent);
+    send_audio('F', p, 4);
+    return unplayed > 0 ? (uint32_t)unplayed : 0;
+}
+
+void esp32_link_audio_drain(void)
+{
+    send_audio('D', NULL, 0);
+}
+
+uint32_t esp32_link_underruns(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    uint32_t n = s_underruns;
+    taskEXIT_CRITICAL(&s_lock);
+    return n;
 }

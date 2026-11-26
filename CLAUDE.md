@@ -37,8 +37,11 @@ in progress; factory image backed up, `docs/backups.md`).
   `link_task.c` = USB link to sync-tunes (player mode: info + restart into sync mode; sync mode: SD writes)
 - Storage: tunes mount read-only at `/tunes` from the SD card if it holds `INDEX.BIN`, else from the `tunes` partition
 - `firmware/s3/components/bsp/`: board drivers; pins only in `include/bsp/board_pins.h`
-- `firmware/esp32/`: ESP32-U4WDH app (shares `components/logic`); pins only in `main/pins.h`. S3 side of the UART link:
-  `main/esp32_link.c` + `bsp_esp32.c`; protocol `logic/chip_link.h` (same frames as `link.h`)
+- `firmware/esp32/`: ESP32-U4WDH app (shares `components/logic`); pins only in `main/pins.h`. `bt_source.c` = A2DP
+  source to the speaker (name in `bt_source.h`, address remembered in its NVS), `link.c` = UART link to the S3
+- Bluetooth speaker output: S3 `main/audio_out.c` picks jack or speaker (speaker whenever the ESP32 reports one
+  streaming; SD tunes only, 44.1 kHz); `main/esp32_link.c` + `bsp_esp32.c` = UART link (2 Mbaud, flow control);
+  protocol `logic/chip_link.h` (same frames as `link.h`), ESP32 buffer `logic/audio_ring.h`
 - `firmware/s3/components/logic/`: pure C, **no ESP-IDF headers** (knob, CST816, INDEX.BIN parser, seek maths, player
   state, controls, battery level, `look.h` speed colours + timeline-ring geometry, `link.h` USB link frames + CRC)
 - `tests/host/`: tests for `logic` (incl. vendor knob equivalence; INDEX.BIN golden fixture shared with Python) and `sync_tunes.py`

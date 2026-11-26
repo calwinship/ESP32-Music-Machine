@@ -1,13 +1,15 @@
-// Bluetooth A2DP source (sender) to one speaker, found by name. Step 2 of the Bluetooth speaker work: it streams a
-// test tone; step 3 replaces the tone with the S3's audio.
+// Bluetooth A2DP source (sender) to one speaker, found by name. Plays the S3's audio from a buffer
+// (logic/audio_ring.h, filled by link.c); silence while there is none.
 //
 // Follows the IDF example examples/bluetooth/bluedroid/classic_bt/a2dp_source (same calls, same order), condensed:
 //   scan (inquiry) -> device named BT_SPEAKER_NAME found -> stop scan -> A2DP connect -> "source ready?" -> "start"
+// A paired speaker usually stops answering scans (it is only visible in pairing mode), so the address of the speaker
+// we connected to is kept in NVS (namespace "speaker"); at start, and after it is not found by a scan, we connect to
+// that address directly. (Not the Bluetooth bond list: it may still hold the factory firmware's pairings, e.g. a phone.)
 //   -> the stack pulls PCM from data_cb: 44.1 kHz, 16-bit, stereo, fixed in IDF (btc_a2dp_source.c:445-449).
 // Bluedroid calls our callbacks from its own task; they only copy what they need into a queue, and one task (bt)
-// runs the state machine plus a 1 s tick, so no state is shared between tasks. data_cb only reads the tone state
-// and bumps a counter.
-#include <math.h>
+// runs the state machine plus a 1 s tick. The audio buffer is the one shared thing: the link task writes it, data_cb
+// (Bluetooth stack task) reads it, both under s_ring_lock (short copies only).
 #include <string.h>
 
 #include "bt_source.h"
@@ -22,6 +24,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs.h"
+#include "logic/audio_ring.h"
+#include "logic/chip_link.h"
 
 static const char *TAG = "bt";
 
@@ -31,10 +36,7 @@ static const char *TAG = "bt";
 #define CONNECT_TIMEOUT 20        // s
 #define STATS_EVERY_S   5
 
-#define TONE_HZ         440
-#define TONE_AMPLITUDE  3277      // -20 dBFS: clearly audible, not loud
-#define SAMPLE_RATE     44100
-#define TABLE_BITS      10
+#define SAMPLE_RATE     CHIP_LINK_AUDIO_RATE
 
 typedef enum { EV_FOUND, EV_SCAN_STOPPED, EV_CONN, EV_MEDIA_ACK, EV_AUDIO } ev_type_t;
 
@@ -51,12 +53,13 @@ static QueueHandle_t s_queue;
 static state_t s_state;
 static media_t s_media;
 static esp_bd_addr_t s_peer;
+static bool s_have_peer;   // s_peer is a speaker we found by name (now or in an earlier run)
 static int s_wait_s;
 
-// data_cb state (written only by data_cb; s_cb_bytes read by the bt task for the rate log)
-static int16_t s_table[1 << TABLE_BITS];
-static uint32_t s_phase, s_step;
-static volatile uint32_t s_cb_bytes;
+static int16_t s_ring_buf[CHIP_LINK_AUDIO_CAPACITY];
+static audio_ring_t s_ring;
+static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t s_cb_bytes;   // written by data_cb, read by the bt task for the rate log
 
 static void post(const ev_t *ev)
 {
@@ -176,15 +179,80 @@ static int32_t data_cb(uint8_t *data, int32_t len)
     if (!data || len <= 0) {
         return 0;
     }
-    int16_t *out = (int16_t *)data;
-    for (int32_t i = 0; i + 1 < len / 2; i += 2) {
-        int16_t v = s_table[s_phase >> (32 - TABLE_BITS)];
-        out[i] = v;
-        out[i + 1] = v;
-        s_phase += s_step;
-    }
+    uint32_t frames = (uint32_t)len / 4;
+    taskENTER_CRITICAL(&s_ring_lock);
+    audio_ring_read_stereo(&s_ring, (int16_t *)data, frames);
+    taskEXIT_CRITICAL(&s_ring_lock);
+    memset(data + frames * 4, 0, (size_t)len - frames * 4);
     s_cb_bytes += (uint32_t)len;
     return len;
+}
+
+void bt_audio_write(uint32_t index, const int16_t *pcm, uint32_t n)
+{
+    taskENTER_CRITICAL(&s_ring_lock);
+    audio_ring_write(&s_ring, index, pcm, n);
+    taskEXIT_CRITICAL(&s_ring_lock);
+}
+
+void bt_audio_flush(uint32_t index)
+{
+    taskENTER_CRITICAL(&s_ring_lock);
+    audio_ring_flush(&s_ring, index);
+    taskEXIT_CRITICAL(&s_ring_lock);
+}
+
+void bt_audio_drain(void)
+{
+    taskENTER_CRITICAL(&s_ring_lock);
+    audio_ring_drain(&s_ring);
+    taskEXIT_CRITICAL(&s_ring_lock);
+}
+
+void bt_status(chip_link_status_t *st)
+{
+    taskENTER_CRITICAL(&s_ring_lock);
+    st->read_index = audio_ring_read_index(&s_ring);
+    st->buffered = s_ring.count;
+    st->underruns = s_ring.underruns;
+    st->lost = s_ring.lost;
+    taskEXIT_CRITICAL(&s_ring_lock);
+    st->speaker = s_state != ST_CONNECTED   ? CHIP_LINK_SPEAKER_NONE
+                  : s_media == MEDIA_STARTED ? CHIP_LINK_SPEAKER_STREAMING
+                                             : CHIP_LINK_SPEAKER_CONNECTED;
+}
+
+#define NVS_NS  "speaker"
+#define NVS_KEY "addr"
+
+static bool load_peer(void)
+{
+    nvs_handle_t h;
+    size_t len = sizeof s_peer;
+    bool ok = nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK;
+    if (ok) {
+        ok = nvs_get_blob(h, NVS_KEY, s_peer, &len) == ESP_OK && len == sizeof s_peer;
+        nvs_close(h);
+    }
+    return ok;
+}
+
+static void save_peer(void)
+{
+    esp_bd_addr_t saved;
+    nvs_handle_t h;
+    size_t len = sizeof saved;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "cannot open NVS: speaker address not saved");
+        return;
+    }
+    if (nvs_get_blob(h, NVS_KEY, saved, &len) != ESP_OK || len != sizeof saved || memcmp(saved, s_peer, len) != 0) {
+        char addr[18];
+        if (nvs_set_blob(h, NVS_KEY, s_peer, sizeof s_peer) == ESP_OK && nvs_commit(h) == ESP_OK) {
+            ESP_LOGI(TAG, "remembered %s for next time", bda_str(s_peer, addr));
+        }
+    }
+    nvs_close(h);
 }
 
 static void scan(void)
@@ -210,6 +278,7 @@ static void handle(const ev_t *ev)
     case EV_FOUND:
         if (s_state == ST_SCANNING) {
             memcpy(s_peer, ev->bda, sizeof s_peer);
+            s_have_peer = true;
             s_state = ST_FOUND;
             ESP_LOGI(TAG, "found \"%s\" at %s", BT_SPEAKER_NAME, bda_str(s_peer, addr));
         }
@@ -217,8 +286,11 @@ static void handle(const ev_t *ev)
     case EV_SCAN_STOPPED:
         if (s_state == ST_FOUND) {
             connect();
+        } else if (s_state == ST_SCANNING && s_have_peer) {
+            ESP_LOGI(TAG, "\"%s\" not visible to a scan: trying its remembered address", BT_SPEAKER_NAME);
+            connect();
         } else if (s_state == ST_SCANNING) {
-            ESP_LOGI(TAG, "\"%s\" not found (in pairing mode? not connected to a phone or Mac?): scanning again",
+            ESP_LOGI(TAG, "\"%s\" not found (on? in pairing mode? not connected to a phone or Mac?): scanning again",
                      BT_SPEAKER_NAME);
             scan();
         }
@@ -226,15 +298,17 @@ static void handle(const ev_t *ev)
     case EV_CONN:
         if (ev->a == ESP_A2D_CONNECTION_STATE_CONNECTED) {
             ESP_LOGI(TAG, "connected to %s; asking the speaker to start", bda_str(ev->bda, addr));
+            save_peer();
             s_state = ST_CONNECTED;
             s_media = MEDIA_IDLE;
             esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
-        } else if (ev->a == ESP_A2D_CONNECTION_STATE_DISCONNECTED &&
-                   (s_state == ST_CONNECTING || s_state == ST_CONNECTED)) {
-            ESP_LOGW(TAG, "%s: retrying in %d s", s_state == ST_CONNECTED ? "disconnected" : "connection failed",
-                     RETRY_S);
+        } else if (ev->a == ESP_A2D_CONNECTION_STATE_DISCONNECTED && s_state == ST_CONNECTED) {
+            ESP_LOGW(TAG, "disconnected: reconnecting in %d s", RETRY_S);
             s_state = ST_RETRY;
             s_wait_s = 0;
+        } else if (ev->a == ESP_A2D_CONNECTION_STATE_DISCONNECTED && s_state == ST_CONNECTING) {
+            ESP_LOGW(TAG, "connection failed (speaker off, or connected to another device?): scanning");
+            scan();
         }
         break;
     case EV_MEDIA_ACK:
@@ -248,7 +322,7 @@ static void handle(const ev_t *ev)
             bool ok = ev->b == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS;
             s_media = ok ? MEDIA_STARTED : MEDIA_IDLE;
             if (ok) {
-                ESP_LOGI(TAG, "streaming: %d Hz tone", TONE_HZ);
+                ESP_LOGI(TAG, "streaming (the S3's audio; silence while it sends none)");
             } else {
                 ESP_LOGW(TAG, "start refused: will ask again");
             }
@@ -265,9 +339,8 @@ static void tick(int *stats_s, uint32_t *last_bytes)
     switch (s_state) {
     case ST_CONNECTING:
         if (++s_wait_s >= CONNECT_TIMEOUT) {
-            ESP_LOGW(TAG, "no answer to connect in %d s: retrying", CONNECT_TIMEOUT);
-            s_state = ST_RETRY;
-            s_wait_s = 0;
+            ESP_LOGW(TAG, "no answer to connect in %d s: scanning", CONNECT_TIMEOUT);
+            scan();
         }
         break;
     case ST_RETRY:
@@ -286,8 +359,12 @@ static void tick(int *stats_s, uint32_t *last_bytes)
     if (++*stats_s >= STATS_EVERY_S) {
         uint32_t now = s_cb_bytes;
         if (s_media == MEDIA_STARTED) {
-            ESP_LOGI(TAG, "audio pulled: %u bytes/s (expect %u)", (unsigned)((now - *last_bytes) / *stats_s),
-                     SAMPLE_RATE * 4);
+            chip_link_status_t st;
+            bt_status(&st);
+            ESP_LOGI(TAG, "pulled %u B/s (expect %u); buffer %u ms, underruns %u, lost %u, dropped %u",
+                     (unsigned)((now - *last_bytes) / *stats_s), SAMPLE_RATE * 4,
+                     (unsigned)(st.buffered * 1000 / SAMPLE_RATE), (unsigned)st.underruns, (unsigned)st.lost,
+                     (unsigned)s_ring.dropped);
         }
         *last_bytes = now;
         *stats_s = 0;
@@ -299,7 +376,14 @@ static void bt_task(void *arg)
     (void)arg;
     int stats_s = 0;
     uint32_t last_bytes = 0;
-    scan();
+    char addr[18];
+    if (load_peer()) {
+        s_have_peer = true;
+        ESP_LOGI(TAG, "remembered speaker %s", bda_str(s_peer, addr));
+        connect();
+    } else {
+        scan();
+    }
     for (;;) {
         ev_t ev;
         if (xQueueReceive(s_queue, &ev, pdMS_TO_TICKS(1000)) == pdTRUE) {
@@ -312,10 +396,7 @@ static void bt_task(void *arg)
 
 esp_err_t bt_source_start(void)
 {
-    for (int i = 0; i < (1 << TABLE_BITS); i++) {
-        s_table[i] = (int16_t)lroundf(TONE_AMPLITUDE * sinf(2.0f * (float)M_PI * (float)i / (1 << TABLE_BITS)));
-    }
-    s_step = (uint32_t)((double)TONE_HZ / SAMPLE_RATE * 4294967296.0);
+    audio_ring_init(&s_ring, s_ring_buf, CHIP_LINK_AUDIO_CAPACITY, CHIP_LINK_AUDIO_PREBUFFER);
     s_queue = xQueueCreate(16, sizeof(ev_t));
 
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));   // Classic only, as the IDF example

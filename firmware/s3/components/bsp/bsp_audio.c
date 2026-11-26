@@ -140,6 +140,11 @@ void bsp_audio_set_gain_q15(uint16_t gain)
     atomic_store_explicit(&s_gain, gain > 32767 ? 32767u : gain, memory_order_relaxed);
 }
 
+uint16_t bsp_audio_gain_q15(void)
+{
+    return (uint16_t)atomic_load_explicit(&s_gain, memory_order_relaxed);
+}
+
 uint32_t bsp_audio_underruns(void)
 {
     return atomic_load_explicit(&s_underruns, memory_order_relaxed);

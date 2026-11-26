@@ -93,12 +93,44 @@ static void test_fits_link_frame(void)
     CHECK_EQ(seq, 9);
 }
 
+static void test_status_roundtrip(void)
+{
+    chip_link_status_t a = {.read_index = 0xDEADBEEF, .buffered = 13230, .underruns = 3, .lost = 510,
+                            .speaker = CHIP_LINK_SPEAKER_STREAMING}, b;
+    uint8_t p[CHIP_LINK_STATUS_BYTES];
+    chip_link_status_pack(&a, p);
+    CHECK(chip_link_status_unpack(p, sizeof p, &b));
+    CHECK_EQ(b.read_index, a.read_index);
+    CHECK_EQ(b.buffered, a.buffered);
+    CHECK_EQ(b.underruns, a.underruns);
+    CHECK_EQ(b.lost, a.lost);
+    CHECK_EQ(b.speaker, a.speaker);
+    CHECK(!chip_link_status_unpack(p, sizeof p - 1, &b));
+}
+
+static void test_audio_room(void)
+{
+    const uint32_t T = CHIP_LINK_AUDIO_TARGET;
+    CHECK_EQ(chip_link_audio_room(0, 0, T), T);
+    CHECK_EQ(chip_link_audio_room(1000, 0, T), T - 1000);
+    CHECK_EQ(chip_link_audio_room(T, 0, T), 0);
+    CHECK_EQ(chip_link_audio_room(T + 5, 0, T), 0);                 // over target (stale status): nothing
+    CHECK_EQ(chip_link_audio_room(100, 200, T), T);                 // ESP32 ahead of us (cannot happen): full room
+    CHECK_EQ(chip_link_audio_room(5, 0xFFFFFFF0u, T), T - 21);      // across the 2^32 wrap
+    // Budget check: capacity holds the target plus a status interval of the fastest refill, with margin.
+    CHECK(CHIP_LINK_AUDIO_TARGET + CHIP_LINK_AUDIO_RATE * CHIP_LINK_STATUS_MS / 1000 < CHIP_LINK_AUDIO_CAPACITY);
+    CHECK(CHIP_LINK_AUDIO_PREBUFFER < CHIP_LINK_AUDIO_TARGET);
+    CHECK_EQ(4 + 2 * CHIP_LINK_AUDIO_MAX_SAMPLES <= CHIP_LINK_MAX_PAYLOAD, 1);
+}
+
 int main(void)
 {
     test_roundtrip();
     test_detects_damage();
     test_varied_bytes();
     test_fits_link_frame();
+    test_status_roundtrip();
+    test_audio_room();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures != 0;
 }
