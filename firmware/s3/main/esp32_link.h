@@ -14,6 +14,8 @@ bool esp32_link_audio_write(const int16_t *pcm, uint32_t n, uint16_t gain_q15);
 // Drops what the ESP32 has buffered (it fades out). Returns how many samples we had sent that were not played yet
 // (from the latest status), so the player can step back by that much.
 uint32_t esp32_link_audio_flush(void);
+// Samples sent but not played yet (from the latest status; 0 if none). Player task only.
+uint32_t esp32_link_unplayed(void);
 // End of the audio for now: the ESP32 plays out its buffer, then idles (not an underrun).
 void esp32_link_audio_drain(void);
 // Times the speaker buffer ran empty while playing (monotonic, summed over ESP32 restarts).

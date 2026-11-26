@@ -92,6 +92,11 @@ void audio_out_drain(void)
     }
 }
 
+uint32_t audio_out_unplayed(void)
+{
+    return s_speaker ? esp32_link_unplayed() : 0;
+}
+
 uint32_t audio_out_underruns(void)
 {
     return bsp_audio_underruns() + esp32_link_underruns();

@@ -16,5 +16,8 @@ bool audio_out_on_speaker(void);
 uint32_t audio_out_cut(void);
 // drain = the tune ended: play out what is buffered.
 void audio_out_drain(void);
+// Samples written but not heard yet: on the speaker, what the ESP32 has not played; 0 on the jack (its 87 ms DMA
+// buffer is not counted, as before).
+uint32_t audio_out_unplayed(void);
 // Underruns on either output (monotonic).
 uint32_t audio_out_underruns(void);

@@ -322,15 +322,20 @@ bool esp32_link_audio_write(const int16_t *pcm, uint32_t n, uint16_t gain_q15)
     return true;
 }
 
-uint32_t esp32_link_audio_flush(void)
+uint32_t esp32_link_unplayed(void)
 {
     chip_link_status_t st;
-    bool ok = fresh_status(&st);
-    int32_t unplayed = ok ? (int32_t)(s_sent - st.read_index) : 0;
+    int32_t unplayed = fresh_status(&st) ? (int32_t)(s_sent - st.read_index) : 0;
+    return unplayed > 0 ? (uint32_t)unplayed : 0;
+}
+
+uint32_t esp32_link_audio_flush(void)
+{
+    uint32_t unplayed = esp32_link_unplayed();
     uint8_t p[4];
     link_put_u32(p, s_sent);
     send_audio('F', p, 4);
-    return unplayed > 0 ? (uint32_t)unplayed : 0;
+    return unplayed;
 }
 
 void esp32_link_audio_drain(void)

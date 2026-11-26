@@ -109,11 +109,15 @@ void player_status_get(player_status_t *out)
 
 static uint32_t tune_ms(uint32_t samples);
 
+// What the screen shows (and the resume point saves) is the position being heard: on the speaker that is behind
+// the decoder by what the ESP32 still has buffered.
 static void status_update(bool title)
 {
+    uint32_t unplayed = s_pl.state == PLAYER_PLAYING ? audio_out_unplayed() : 0;
+    uint32_t heard = s_pl.position > unplayed ? s_pl.position - unplayed : 0;
     speed_t sp;
-    speed_at(&s_tune, s_pl.position, &sp);
-    uint16_t permille = speed_permille(&sp, s_pl.position);
+    speed_at(&s_tune, heard, &sp);
+    uint16_t permille = speed_permille(&sp, heard);
     uint32_t total_ms = s_tune.sample_rate ? (uint32_t)((uint64_t)s_tune.total_samples * 1000u / s_tune.sample_rate)
                                            : 0;
     uint32_t bounds[TUNE_INDEX_MAX_MARKERS + 1] = {0};
@@ -128,7 +132,7 @@ static void status_update(bool title)
     s_status.tune_id = s_tune.tune_id;
     s_status.icon = s_tune.icon;
     s_status.colour = s_tune.colour;
-    s_status.elapsed_ms = player_elapsed_ms(&s_pl);
+    s_status.elapsed_ms = tune_ms(heard);
     s_status.total_ms = total_ms;
     s_status.state = s_pl.state;
     s_status.tune = s_tune_i;
