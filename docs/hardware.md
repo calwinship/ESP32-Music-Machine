@@ -101,15 +101,18 @@ GPIO, so tearing-effect sync is not available (my reading of the drawing).
 | 32 | `XSMT` | **PCM5100A soft-mute pin.** Only the ESP32 controls DAC mute | SCH p3, p5 |
 | 2, 4, 21, 33 | `ESP32_IO2/IO4/IO21/IO33` | Labelled on p3 but found on no other page. **UNVERIFIED** | SCH p3 |
 
-Factory ESP32 firmware (BIN-32 app descriptor): project `TAIJI_KNOB_32`, built 2025-04-18 with IDF `v5.4-727-g5cbd2a3877`.
+**Chip (esptool 2026-11-26):** ESP32-U4WDH rev v3.1, dual core 240 MHz, Wi-Fi + Classic BT, MAC 48:3f:da:d4:08:98. Its CH340 flashes and reads reliably only at **115200 baud** (460800/921600: "Invalid head of packet").
+
+**Replaced 2026-11-26 by `firmware/esp32`** (factory image backed up first: `docs/backups.md`). Factory ESP32 firmware (BIN-32 app descriptor): project `TAIJI_KNOB_32`, built 2025-04-18 with IDF `v5.4-727-g5cbd2a3877`.
 Its strings include Bluetooth A2DP sink/source, AVRC, `TAIJI_KNOB_HID`, `../main/uart1.c` (task `task_uart1`), `../main/iot_knob.c` and an I2S TX
 channel. It appears to be a Bluetooth audio receiver plus BT HID knob that talks to the S3 over UART1. **What it actually does: UNVERIFIED.**
 
 ## How the two chips are linked
 
 1. **UART:** S3 GPIO38 (`ESP32S3_TX`) ↔ ESP32 IO18, and S3 GPIO48 (`ESP32S3_RX`) ↔ ESP32 IO23 (SCH p2, p3).
-   Direction is inferred only from net names: "S3_TX" suggests the S3 transmits on GPIO38. **Direction, baud rate and protocol are UNVERIFIED.**
-   No ESP-IDF demo uses this link.
+   **Verified 2026-11-26 with our own firmware on both chips** (`logic/chip_link.h`): S3 GPIO38 TX → ESP32 IO18 RX and
+   ESP32 IO23 TX → S3 GPIO48 RX, 8N1, no flow-control lines. Since we write both ends, the direction is our choice; it
+   follows the net names. 1, 2 and 3 Mbaud: 0 errors (verification log). The factory firmware's own protocol is unknown.
 2. **Shared DAC via CH445P (U18)**, a 4-pole double-throw analog switch (SCH p5; WIKI "Four-pole double-throw"). The `S1x` inputs come
    from the ESP32 and the `S2x` inputs from the S3, while `Dx` outputs drive the PCM5100A BCK/DIN/LRCK. `IN` = S3 GPIO0, `EN#` = GND (always enabled).
    The demo comment says GPIO0 high → S3 (`audio_bsp.c:204`). R58 pulls GPIO0 up, so the S3 is selected while GPIO0 floats.
@@ -140,6 +143,8 @@ un-muted, and could change with noise or leakage. The same applies while the ESP
 before its app configures IO32. So no S3 audio result is meaningful unless the ESP32 firmware drives IO32 high. The factory
 ESP32 firmware (BIN-32) contains I2S TX code, so it presumably manages XSMT, but **how it drives IO32 is UNVERIFIED**.
 This is a reason never to erase the ESP32 without a plan. If S3 audio is ever silent, suspect XSMT first.
+**Our ESP32 firmware** (`firmware/esp32`, since 2026-11-26) sets IO32 high as its first action; the jack plays normally
+with it (verification log).
 
 ## Peripheral details
 
@@ -230,6 +235,9 @@ The WIKI ESP-IDF section names no IDF version. Its Arduino section requires ardu
 | 2026-11-26 | **Tunes on the SD card**: `./sync-tunes --wipe-card` wrote a 41.61 MB FAT16 image (own builder, 1 KB clusters, 40464 clusters; 16 tunes at 96 kbps) through the firmware's USB link (sync mode: each 32 KB piece written, read back and compared on the board) in 140 s, 0.30 MB/s; a second run without `--wipe-card` 137 s. Boot: `SD card APPSD (480 MB) mounted at /tunes`, `INDEX.BIN: 16 tunes`. Before that, with the old FAT32 card: `SD card has no INDEX.BIN` and fallback to the `tunes` partition (16 tunes). Logs keep arriving after the console moves to the USB-Serial-JTAG driver. User: playback sounds right, knob seeking, speed segments and tune list work, "Syncing tunes" screen shown ("yes to all"). Underruns were not logged during the user's test (the 5-min capture ran before it) | `./sync-tunes` output, `./flash`/`./logs` boot logs, `tools/board_link.py` info; user report |
 | 2026-11-26 | **Interrupted SD sync**: sync mode entered, `S` (sector 0 cleared), 20 of ~1270 pieces written, then the Mac side stopped. Board: `no sync traffic for 60 s: back to the player`, restart, SD mount fails (`mount_to_vfs failed`), **falls back to the `tunes` partition, 16 tunes**. Found and fixed: the failed mount discarded the card handle, so the board reported no card (`card_sectors=0`) and sync-tunes would have said "no SD card"; now it re-checks the card (`SD card: no tunes volume`, 983040 sectors). `./sync-tunes` then refused without `--wipe-card` (as designed) and with it rewrote the card in 137 s; boot: `SD card APPSD (480 MB) mounted`, 16 tunes | `./logs`, `tools/board_link.py` info, `./sync-tunes` output |
 | 2026-11-26 | **ESP32-U4WDH identified and backed up** (read only): esptool reports `ESP32-U4WDH (revision v3.1)`, Dual Core, 240 MHz, WiFi + BT, MAC 48:3f:da:d4:08:98, flash manufacturer 0x46 device 0x4016, 4 MB. Full 4 MB read at 115200 baud (921600/460800 fail through the CH340: "Invalid head of packet"); `verify_flash` digest matched. Checksum in `docs/backups.md` | esptool output |
+| 2026-11-26 | **First flash of the ESP32-U4WDH** (`./flash-esp32 --yes`, 115200 baud): bootloader 0x1000, partition table 0x8000 (nvs 0x9000/24K, phy_init, factory 0x10000/1.5M), app 0x10000; NVS not erased; each write `Hash of data verified`. Boots IDF v5.5.6: `DAC un-muted (IO32 high); link on UART1 TX IO23 RX IO18 at 115200 baud` | flash-esp32 output + ESP32 boot log (CH340) |
+| 2026-11-26 | **Jack audio with our ESP32 firmware** (XSMT driven by it, factory firmware gone): a tune plays normally on the 3.5 mm jack | user: "yes" |
+| 2026-11-26 | **S3 ↔ ESP32 UART link**: S3 pings at 115200 (`ESP32 answers: link version 1`), then 500 echo frames of 1 KB (stop-and-wait, CRC + pattern check) per rate: **1 Mbaud 500/500, 2 Mbaud 500/500, 3 Mbaud 500/500**; S3 and ESP32 both report bad crc 0, skipped 0, FIFO/buffer overflows 0, framing errors 0. Echo throughput 45 / 84 / 118 KB/s each way (≈90/85/80 % of the line rate for stop-and-wait). Rate changes and the return to 115200 worked. (A first run lost time to `uart_read_bytes` waiting for a full buffer; fixed by reading only what is buffered) | `./logs 45` |
 
 ## Known quirks in the vendor demo code (for later)
 

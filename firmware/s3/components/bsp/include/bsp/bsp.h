@@ -77,6 +77,23 @@ int bsp_link_read(void *buf, size_t len, int timeout_ms);
 bool bsp_link_write(const void *buf, size_t len);
 void bsp_link_flush(int timeout_ms);
 
+// ---- UART link to the ESP32-U4WDH (UART1, pins in board_pins.h; protocol: logic/chip_link.h) ----------------------
+esp_err_t bsp_esp32_start(uint32_t baud);
+esp_err_t bsp_esp32_set_baud(uint32_t baud);
+// Bytes read (0 on timeout).
+int bsp_esp32_read(void *buf, size_t len, int timeout_ms);
+// Queues buf for sending; false if it could not be queued within 200 ms.
+bool bsp_esp32_write(const void *buf, size_t len);
+void bsp_esp32_wait_tx(int timeout_ms);
+// Drops received bytes not yet read.
+void bsp_esp32_flush_rx(void);
+typedef struct {
+    uint32_t overflows;   // UART hardware FIFO or driver buffer overflowed (bytes lost)
+    uint32_t errors;      // framing / parity errors (signal problems)
+} bsp_esp32_stats_t;
+// Counters since bsp_esp32_start (or the last bsp_esp32_set_baud).
+bsp_esp32_stats_t bsp_esp32_stats(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,6 +1,7 @@
 // Tune player. Boots into the last tune and position (paused) if NVS has one, else plays the first tune in /tunes
 // (written by ./sync-tunes) from its first marker. Controls and screen: ui.h.
 #include "bsp/bsp.h"
+#include "esp32_link.h"
 #include "esp_log.h"
 #include "link_task.h"
 #include "logic/controls.h"
@@ -30,5 +31,6 @@ void app_main(void)
     ui_start(volume);
     ESP_ERROR_CHECK(bsp_knob_start());
     link_task_start();
+    esp32_link_start();
     ESP_LOGI(TAG, "ready");
 }

@@ -18,3 +18,4 @@ __pycache__/
 
 # Generated from sdkconfig.defaults by the build (defaults are the source of truth)
 firmware/s3/sdkconfig
+firmware/esp32/sdkconfig

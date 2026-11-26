@@ -1,12 +1,16 @@
 # ESP32-S3-Knob-Touch-LCD-1.8 firmware
 
-Waveshare dual-MCU board: **ESP32-S3R8** (our app) + **ESP32-U4WDH** (factory firmware, hands off).
+Waveshare dual-MCU board: **ESP32-S3R8** (our app) + **ESP32-U4WDH** (`firmware/esp32`: Bluetooth speaker output,
+in progress; factory image backed up, `docs/backups.md`).
 **Hardware facts (pins, chip ownership, inter-chip links, verification log): `docs/hardware.md`.** Read it before touching hardware code.
 
 ## Commands (repo root)
 - `./build`: build `firmware/s3`
 - `./flash [secs]`: build + flash the **S3 only** + print boot logs (default 8 s)
 - `./logs [secs] [--reset none]`: capture logs without a TTY (resets the board unless `--reset none`)
+- `./flash-esp32`: build `firmware/esp32`; `./flash-esp32 --yes [secs]` also flashes the **ESP32-U4WDH only** (CH340
+  `1a86:7523`, plug flipped, 115200 baud) + boot log. Only with the user's OK for that flash. ESP32 logs:
+  `./logs <secs> -p <CH340 port> --allow-non-espressif --reset classic`
 - `./test`: host unit tests: `components/logic` (cc + ASan/UBSan) and `tools/sync_tunes.py` (Python), no board needed
 - `./sync-tunes [--wipe-card] [--built-in] [--no-flash]`: `recordings/*.m4a` → MP3 +
   `INDEX.BIN` → FAT image → **SD card** (default, 96 kbps, own FAT16 builder, written through the running firmware over
@@ -33,6 +37,8 @@ Waveshare dual-MCU board: **ESP32-S3R8** (our app) + **ESP32-U4WDH** (factory fi
   `link_task.c` = USB link to sync-tunes (player mode: info + restart into sync mode; sync mode: SD writes)
 - Storage: tunes mount read-only at `/tunes` from the SD card if it holds `INDEX.BIN`, else from the `tunes` partition
 - `firmware/s3/components/bsp/`: board drivers; pins only in `include/bsp/board_pins.h`
+- `firmware/esp32/`: ESP32-U4WDH app (shares `components/logic`); pins only in `main/pins.h`. S3 side of the UART link:
+  `main/esp32_link.c` + `bsp_esp32.c`; protocol `logic/chip_link.h` (same frames as `link.h`)
 - `firmware/s3/components/logic/`: pure C, **no ESP-IDF headers** (knob, CST816, INDEX.BIN parser, seek maths, player
   state, controls, battery level, `look.h` speed colours + timeline-ring geometry, `link.h` USB link frames + CRC)
 - `tests/host/`: tests for `logic` (incl. vendor knob equivalence; INDEX.BIN golden fixture shared with Python) and `sync_tunes.py`
@@ -50,7 +56,8 @@ Waveshare dual-MCU board: **ESP32-S3R8** (our app) + **ESP32-U4WDH** (factory fi
 ## Rules
 - **Never claim something works on hardware without log evidence or the user's confirmation.** You can't see the
   screen or hear audio: ask specific yes/no questions. Record results in the `docs/hardware.md` verification log.
-- **Flash only the ESP32-S3.** Never flash, erase, or open the port of the ESP32-U4WDH without asking. Its port
+- **Flash the ESP32-U4WDH only with `./flash-esp32 --yes`, and only after the user agrees to that flash.** Never erase
+  it or open its port without asking. Our ESP32 firmware must drive XSMT (IO32) high, or the jack goes silent. Its port
   appears when the USB-C plug is flipped (WCH CH340 `1a86:7523`). Always take the port from `monitor.py --print-port`;
   never run `idf.py flash` without `-p`.
 - **Keep drivers separate from logic.** Anything decidable without hardware goes in `components/logic` with host tests.

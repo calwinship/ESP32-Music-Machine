@@ -12,7 +12,7 @@ Notes
 - The shipped S3 firmware is **not** the vendor's `WX-ESP32S3-KNOB_V1.2.bin`: 510 of that file's 523 4 KB blocks differ from this
   backup. Restore from this backup, not the vendor BIN.
 - Restore (S3 only): `esptool.py --port <port> write_flash 0 ~/esp/backups/knob-s3-factory-44bd8d7aa650-2026-11-14.bin`
-- ESP32-U4WDH: taken before its first flash (Bluetooth speaker work) through the CH340 bridge (`/dev/cu.usbserial-10`) with
+- ESP32-U4WDH: taken before its first flash (it now runs `firmware/esp32`, flashed 2026-11-26) (Bluetooth speaker work) through the CH340 bridge (`/dev/cu.usbserial-10`) with
   `esptool.py --chip esp32 read_flash 0 0x400000 <file>` at the **default 115200 baud**: 921600 and 460800 failed with
   "Invalid head of packet" (serial noise), 115200 took 377 s. Only reads were done; nothing was written.
 - The vendor `ESP32-KNOB_ESP32_0.bin` (1.1 MB) matches this backup except 6 of its 277 4 KB blocks (first difference at

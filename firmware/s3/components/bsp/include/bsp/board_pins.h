@@ -53,3 +53,8 @@
 #define BSP_SD_PIN_D1        GPIO_NUM_6
 #define BSP_SD_PIN_D2        GPIO_NUM_42
 #define BSP_SD_PIN_D3        GPIO_NUM_2
+
+// Link to the ESP32-U4WDH: UART (SCH p2/p3 net table, docs/hardware.md "How the two chips are linked"). Direction is
+// our choice (we write both firmwares) and follows the net names: S3 transmits on ESP32S3_TX, receives on ESP32S3_RX.
+#define BSP_ESP32_PIN_TX     GPIO_NUM_38   // ESP32S3_TX -> ESP32 IO18
+#define BSP_ESP32_PIN_RX     GPIO_NUM_48   // ESP32S3_RX <- ESP32 IO23

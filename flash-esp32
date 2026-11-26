@@ -1,0 +1,29 @@
+#!/bin/zsh
+# Build firmware/esp32 and flash it to the ESP32-U4WDH ONLY, then print its boot log.
+# Usage: ./flash-esp32            build only (never touches a port)
+#        ./flash-esp32 --yes [s]  build, flash, then s seconds of log (default 8)
+# The port must be the ESP32's CH340 bridge (USB 1a86:7523, plug flipped); exactly one, or it refuses. So it can
+# never write to the S3. Flashing runs at 115200: 460800 and 921600 fail through this CH340 (docs/backups.md).
+# Factory firmware backup and restore command: docs/backups.md.
+set -euo pipefail
+ROOT="${0:A:h}"
+. "$ROOT/tools/idf_env.sh"
+cd "$ROOT/firmware/esp32"
+if [[ "${1:-}" != "--yes" ]]; then
+  idf.py build
+  echo "flash-esp32: built only. Run ./flash-esp32 --yes to write it to the ESP32-U4WDH."
+  exit 0
+fi
+PORT=$(python - <<'PY'
+import sys
+from serial.tools import list_ports
+ports = [p.device for p in list_ports.comports() if p.vid == 0x1A86 and p.pid == 0x7523]
+if len(ports) != 1:
+    found = ", ".join(f"{p.device} [{p.vid and hex(p.vid)}:{p.pid and hex(p.pid)}]" for p in list_ports.comports())
+    sys.exit(f"flash-esp32: need exactly one ESP32 CH340 port (1a86:7523; flip the USB-C plug). Found: {found or 'none'}")
+print(ports[0])
+PY
+)
+echo "flash-esp32: ESP32-U4WDH at $PORT"
+idf.py -p "$PORT" -b 115200 build flash
+python "$ROOT/tools/monitor.py" "${2:-8}" -p "$PORT" --allow-non-espressif --reset classic

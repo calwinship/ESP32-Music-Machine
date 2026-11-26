@@ -1,0 +1,9 @@
+# ESP32-U4WDH: dual core 240 MHz, 4 MB flash in package, no PSRAM (esptool 2026-11-26, docs/hardware.md).
+CONFIG_IDF_TARGET="esp32"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# 1.5 MB app slot: the Bluetooth stack (next step) does not fit the default 1 MB.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_FREERTOS_HZ=1000
+# Log console: UART0 through the CH340 (plug flipped), 115200
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
