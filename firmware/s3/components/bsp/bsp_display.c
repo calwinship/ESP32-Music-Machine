@@ -32,6 +32,8 @@ static const char *TAG = "bsp_display";
 
 static SemaphoreHandle_t s_lvgl_mux;
 static i2c_master_dev_handle_t s_touch;
+#define TOUCH_INIT_TRIES 10
+#define TOUCH_RETRY_MS   20
 
 // ---- backlight (vendor lcd_bl_pwm_bsp.c: LEDC timer 3, channel 1, 50 kHz, 8-bit) --------------------------------
 static esp_err_t backlight_init(uint8_t duty)
@@ -115,8 +117,25 @@ static esp_err_t touch_init(void)
         .scl_speed_hz = BSP_I2C_HZ,
     };
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(bus, &dev_cfg, &s_touch), TAG, "touch dev");
-    const uint8_t normal_mode[2] = {0x00, 0x00};  // vendor: write 0x00 to reg 0x00 ("switch to normal mode")
-    ESP_RETURN_ON_ERROR(i2c_master_transmit(s_touch, normal_mode, sizeof normal_mode, 1000), TAG, "touch init");
+    // Vendor: write 0x00 to reg 0x00 ("switch to normal mode"). The CST816 sometimes does not ACK straight after an
+    // S3-only reset (seen 2026-11-26: one boot in two; it then aborted the app). Retry, and if it still does not
+    // answer, carry on: lvgl_touch_cb reads it every LV_INDEV_DEF_READ_PERIOD and reports "released" until it does.
+    const uint8_t normal_mode[2] = {0x00, 0x00};
+    esp_err_t err = ESP_FAIL;
+    int attempt;
+    for (attempt = 1; attempt <= TOUCH_INIT_TRIES; attempt++) {
+        err = i2c_master_transmit(s_touch, normal_mode, sizeof normal_mode, 100);
+        if (err == ESP_OK) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(TOUCH_RETRY_MS));
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "touch chip not answering after %d tries (%s): continuing; touch works once it answers",
+                 TOUCH_INIT_TRIES, esp_err_to_name(err));
+    } else if (attempt > 1) {
+        ESP_LOGW(TAG, "touch chip answered on try %d of %d", attempt, TOUCH_INIT_TRIES);
+    }
     return ESP_OK;
 }
 
