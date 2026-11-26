@@ -104,7 +104,7 @@ GPIO, so tearing-effect sync is not available (my reading of the drawing).
 **Chip (esptool 2026-11-26):** ESP32-U4WDH rev v3.1, dual core 240 MHz, Wi-Fi + Classic BT, MAC 48:3f:da:d4:08:98. Its CH340 flashes and reads reliably only at **115200 baud** (460800/921600: "Invalid head of packet").
 
 **Replaced 2026-11-26 by `firmware/esp32`** (factory image backed up first: `docs/backups.md`). Factory ESP32 firmware (BIN-32 app descriptor): project `TAIJI_KNOB_32`, built 2025-04-18 with IDF `v5.4-727-g5cbd2a3877`.
-Its strings include Bluetooth A2DP sink/source, AVRC, `TAIJI_KNOB_HID`, `../main/uart1.c` (task `task_uart1`), `../main/iot_knob.c` and an I2S TX
+Its strings include Bluetooth A2DP sink/source (it is a **sink**: "Advanced Audio Sink", `BtI2STask`), AVRC, `TAIJI_KNOB_HID`, `../main/uart1.c` (task `task_uart1`), `../main/iot_knob.c` and an I2S TX
 channel. It appears to be a Bluetooth audio receiver plus BT HID knob that talks to the S3 over UART1. **What it actually does: UNVERIFIED.**
 
 ## How the two chips are linked
@@ -238,6 +238,7 @@ The WIKI ESP-IDF section names no IDF version. Its Arduino section requires ardu
 | 2026-11-26 | **First flash of the ESP32-U4WDH** (`./flash-esp32 --yes`, 115200 baud): bootloader 0x1000, partition table 0x8000 (nvs 0x9000/24K, phy_init, factory 0x10000/1.5M), app 0x10000; NVS not erased; each write `Hash of data verified`. Boots IDF v5.5.6: `DAC un-muted (IO32 high); link on UART1 TX IO23 RX IO18 at 115200 baud` | flash-esp32 output + ESP32 boot log (CH340) |
 | 2026-11-26 | **Jack audio with our ESP32 firmware** (XSMT driven by it, factory firmware gone): a tune plays normally on the 3.5 mm jack | user: "yes" |
 | 2026-11-26 | **S3 ↔ ESP32 UART link**: S3 pings at 115200 (`ESP32 answers: link version 1`), then 500 echo frames of 1 KB (stop-and-wait, CRC + pattern check) per rate: **1 Mbaud 500/500, 2 Mbaud 500/500, 3 Mbaud 500/500**; S3 and ESP32 both report bad crc 0, skipped 0, FIFO/buffer overflows 0, framing errors 0. Echo throughput 45 / 84 / 118 KB/s each way (≈90/85/80 % of the line rate for stop-and-wait). Rate changes and the return to 115200 worked. (A first run lost time to `uart_read_bytes` waiting for a full buffer; fixed by reading only what is buffered) | `./logs 45` |
+| 2026-11-26 | **Bluetooth A2DP source on the ESP32-U4WDH** (`firmware/esp32` step 2, IDF v5.5.6 Bluedroid, Classic only, app 1.0 MB): scan found the user's speaker `"J33"` (25:b9:77:82:20:6c) in under 0.1 s; paired (SSP), connected, media started 3.9 s after boot, AVRCP connected. Stack pulls 44.1 kHz 16-bit stereo at 175820–176742 B/s (expect 176400) every 5 s for 60 s. Existing NVS (factory data) opened without erase; first-run `phy_init: failed to load RF calibration data` → full calibration (expected once) | ESP32 log via CH340 (`./flash-esp32 --yes 60`); user: tone heard, clean (no gaps/clicks) |
 
 ## Known quirks in the vendor demo code (for later)
 
