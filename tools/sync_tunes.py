@@ -47,12 +47,15 @@ ICONS_FILE = ROOT / 'tools' / 'icons.txt'
 DEFAULT_ICON = 'music'
 RECORDING_EXTS = ('.m4a',)
 
-# Tune format, chosen 2026-11-15 by listening test: MP3 CBR, mono, 32 kHz (a DAC rate verified on the board).
-# The bitrate is the only knob (same decoder, same firmware): SD card 96 kbps (blind test 2026-11-25 ranked
+# Tune format: MP3 CBR mono (listening test 2026-11-15). Bitrate: SD card 96 kbps (blind test 2026-11-25 ranked
 # 96 > 64 > 48 > 32, "all pretty much the same"); built-in flash 32 kbps, which is what fits the partition.
+# Sample rate: SD card 44.1 kHz since 2026-11-26, the rate the Bluetooth (A2DP) sender takes, so the board never
+# resamples (user's choice); built-in flash stays 32 kHz (chosen 2026-11-15 at 32 kbps; jack only). Both are DAC
+# rates verified on the board. The firmware reads the rate per tune from INDEX.BIN.
 SD_BITRATE_KBPS = 96
 FLASH_BITRATE_KBPS = 32
-SAMPLE_RATE = 32000
+SD_SAMPLE_RATE = 44100
+FLASH_SAMPLE_RATE = 32000
 CHANNELS = 1
 
 MP3_DECODER_DELAY = 529     # samples every MP3 decoder adds on top of the LAME tag's encoder delay (ffmpeg, LAME)
@@ -730,9 +733,9 @@ def source_duration_s(path):
                       str(path)]).strip())
 
 
-def encode(src, cache_dir, bitrate_kbps=FLASH_BITRATE_KBPS):
+def encode(src, cache_dir, bitrate_kbps=FLASH_BITRATE_KBPS, sample_rate=FLASH_SAMPLE_RATE):
     """recording -> MP3 bytes (cached by content + settings)."""
-    settings = f'mp3 cbr {bitrate_kbps}k {SAMPLE_RATE}Hz {CHANNELS}ch v1'
+    settings = f'mp3 cbr {bitrate_kbps}k {sample_rate}Hz {CHANNELS}ch v1'
     h = hashlib.sha256(settings.encode())
     with open(src, 'rb') as f:
         for chunk in iter(lambda: f.read(1 << 20), b''):
@@ -742,7 +745,7 @@ def encode(src, cache_dir, bitrate_kbps=FLASH_BITRATE_KBPS):
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp = out.with_suffix('.tmp.mp3')
         run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src), '-vn', '-ac', str(CHANNELS),
-             '-ar', str(SAMPLE_RATE), '-c:a', 'libmp3lame', '-b:a', f'{bitrate_kbps}k',
+             '-ar', str(sample_rate), '-c:a', 'libmp3lame', '-b:a', f'{bitrate_kbps}k',
              '-id3v2_version', '0', '-write_id3v1', '0', '-map_metadata', '-1', str(tmp)])
         tmp.rename(out)
     return out.read_bytes()
@@ -850,8 +853,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='sync-tunes', description=__doc__.split('\n\n')[0])
     ap.add_argument('--no-flash', action='store_true', help='do everything except writing to the board')
     ap.add_argument('--built-in', action='store_true',
-                    help=f'write the built-in flash `tunes` partition ({FLASH_BITRATE_KBPS} kbps) instead of the SD '
-                         f'card ({SD_BITRATE_KBPS} kbps)')
+                    help=f'write the built-in flash `tunes` partition ({FLASH_BITRATE_KBPS} kbps, '
+                         f'{FLASH_SAMPLE_RATE / 1000:g} kHz) instead of the SD card ({SD_BITRATE_KBPS} kbps, '
+                         f'{SD_SAMPLE_RATE / 1000:g} kHz)')
     ap.add_argument('--wipe-card', action='store_true',
                     help='allow erasing an SD card that does not hold tunes yet (a new card)')
     ap.add_argument('--write-test-fixture', metavar='PATH', help=argparse.SUPPRESS)
@@ -863,6 +867,7 @@ def main(argv=None):
 
     to_card = not args.built_in
     kbps = SD_BITRATE_KBPS if to_card else FLASH_BITRATE_KBPS
+    rate = SD_SAMPLE_RATE if to_card else FLASH_SAMPLE_RATE
     tunes, ignored = scan(RECORDINGS)
     if not tunes:
         raise SyncError(f'no {"/".join(RECORDING_EXTS)} files in {RECORDINGS}')
@@ -871,10 +876,10 @@ def main(argv=None):
 
     # 1. encode + parse
     for t in tunes:
-        t.stream = parse_mp3(encode(t.src, BUILD / 'cache', kbps))
-        if (t.stream.sample_rate, t.stream.channels, t.stream.bitrate_kbps) != (SAMPLE_RATE, CHANNELS, kbps):
+        t.stream = parse_mp3(encode(t.src, BUILD / 'cache', kbps, rate))
+        if (t.stream.sample_rate, t.stream.channels, t.stream.bitrate_kbps) != (rate, CHANNELS, kbps):
             raise SyncError(f'{t.title}: encoder produced an unexpected format')
-        src_s, got_s = source_duration_s(t.src), t.stream.total_samples / SAMPLE_RATE
+        src_s, got_s = source_duration_s(t.src), t.stream.total_samples / rate
         if abs(src_s - got_s) > 0.05:
             raise SyncError(f'{t.title}: duration {got_s:.3f} s after encoding vs {src_s:.3f} s source')
 
@@ -886,7 +891,7 @@ def main(argv=None):
     new_markers = []
     for t in tunes:
         key = tune_key(t.title)
-        duration_ms = t.stream.total_samples * 1000 // SAMPLE_RATE
+        duration_ms = t.stream.total_samples * 1000 // rate
         if key in marker_files:
             t.marker_file = marker_files[key]
             tf = parse_tune_file(t.marker_file.read_text(encoding='utf-8'), duration_ms,
@@ -910,13 +915,13 @@ def main(argv=None):
 
     # 3. index + size check
     files = [(f'T{i:02d}.MP3', t) for i, t in enumerate(tunes, 1)]
-    index = write_index([IndexTune(t.tune_id, t.title, name, SAMPLE_RATE, CHANNELS, t.stream.total_samples,
+    index = write_index([IndexTune(t.tune_id, t.title, name, rate, CHANNELS, t.stream.total_samples,
                                    len(t.stream.audio), t.stream.delay, MP3_SAMPLES_PER_FRAME, t.markers_ms,
                                    seconds_table(t.stream), icons[t.icon],
                                    t.colour if t.colour is not None else default_colour(t.tune_id))
                       for name, t in files])
     read_index(index)  # self-check
-    total_min = sum(t.stream.total_samples for t in tunes) / SAMPLE_RATE / 60
+    total_min = sum(t.stream.total_samples for t in tunes) / rate / 60
     if to_card:
         clusters, spc = sd_layout([len(t.stream.audio) for _, t in files] + [len(index)])
         where = 'the SD card'
@@ -976,11 +981,11 @@ def main(argv=None):
 
     # 6. report
     print(f'\nsync-tunes: {len(tunes)} tunes for {where} ({total_min:.1f} min, MP3 {kbps} kbps mono '
-          f'{SAMPLE_RATE // 1000} kHz)')
+          f'{rate / 1000:g} kHz)')
     for name, t in files:
         marks = ', '.join(format_time_ms(m) for m in t.markers_ms) or '-'
         colour = t.colour if t.colour is not None else default_colour(t.tune_id)
-        print(f'  {name}  {t.tune_id:08x}  {format_time_ms(t.stream.total_samples * 1000 // SAMPLE_RATE):>7}  '
+        print(f'  {name}  {t.tune_id:08x}  {format_time_ms(t.stream.total_samples * 1000 // rate):>7}  '
               f'starts: {marks:<22} {t.icon:<9} #{colour:06X}  {t.title}')
     if to_card:
         if card:

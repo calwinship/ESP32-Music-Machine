@@ -283,6 +283,10 @@ static void test_mp3_frame_len(void)
     CHECK_EQ(mp3_frame_len(mono32k32), 144);
     CHECK_EQ(mp3_frame_len(info40k), 180);
     CHECK_EQ(mp3_frame_len(padded44), 105);
+    const uint8_t sd96k44[4] = {0xFF, 0xFB, 0x70, 0xC4};       // SD card format since 2026-11-26: 96 kbps 44.1 kHz
+    const uint8_t sd96k44pad[4] = {0xFF, 0xFB, 0x72, 0xC4};    // ... with the padding byte (313.47 bytes on average)
+    CHECK_EQ(mp3_frame_len(sd96k44), 313);
+    CHECK_EQ(mp3_frame_len(sd96k44pad), 314);
     CHECK_EQ(mp3_frame_len(crc48k48), 144);
     CHECK_EQ(mp3_frame_len(mpeg2), 0);
     CHECK_EQ(mp3_frame_len(layer2), 0);

@@ -230,6 +230,47 @@ class Mp3(unittest.TestCase):
             self.assertEqual(f, max(0, first - 1))
 
 
+def mp3_frame_44k(main_data_begin, padded, bitrate_index=7, pad=b''):
+    """MPEG-1 Layer III, 44.1 kHz, mono, no CRC; 96 kbps -> 313 bytes, 314 with the padding bit (as LAME alternates)."""
+    hdr = bytes([0xFF, 0xFB, (bitrate_index << 4) | (0 << 2) | (int(padded) << 1), 0xC0])
+    side = bytes([main_data_begin >> 1, (main_data_begin & 1) << 7]) + bytes(15)
+    length = 144000 * st._BITRATES_V1_L3[bitrate_index] // 44100 + int(padded)
+    body = (hdr + side + pad)[:length]
+    return body + bytes(length - len(body))
+
+
+class Mp3At44k(unittest.TestCase):
+    """SD card format since 2026-11-26: frame lengths vary by the padding byte, so offsets must follow each header."""
+
+    def stream(self, n, delay=576, padding=1472):
+        tag = b'Info' + struct.pack('>I', 0)
+        lame = b'Lavc62.28' + bytes(12) + bytes([delay >> 4, ((delay & 15) << 4) | (padding >> 8), padding & 255])
+        frames = [mp3_frame_44k(0, i % 3 != 0) for i in range(n)]   # roughly LAME's 313/314 pattern
+        return mp3_frame_44k(0, False, pad=tag + lame) + b''.join(frames), frames
+
+    def test_offsets_follow_padding(self):
+        data, frames = self.stream(120)
+        s = st.parse_mp3(data)
+        self.assertEqual((s.sample_rate, s.channels, s.bitrate_kbps), (44100, 1, 96))
+        self.assertEqual(len(s.offsets), 120)
+        self.assertEqual(s.offsets[:4], [0, 313, 627, 941])
+        self.assertEqual(s.offsets[-1] + len(frames[-1]), len(s.audio))
+        self.assertEqual(s.total_samples, 120 * 1152 - 1105 - (1472 - 529))
+
+    def test_seconds_table_at_44k(self):
+        s = st.parse_mp3(self.stream(200)[0])
+        table = st.seconds_table(s)
+        self.assertEqual(len(table), -(-s.total_samples // 44100))
+        for sec, (off, f) in enumerate(table):
+            self.assertEqual(off, s.offsets[f])
+            self.assertEqual(f, max(0, (sec * 44100 + s.delay) // 1152 - 1))
+
+    def test_card_and_flash_rates(self):
+        # Card: the A2DP sender's fixed input rate (no resampling on the board). Flash: unchanged. Both DAC-verified.
+        self.assertEqual(st.SD_SAMPLE_RATE, 44100)
+        self.assertEqual(st.FLASH_SAMPLE_RATE, 32000)
+
+
 class Index(unittest.TestCase):
     def test_round_trip(self):
         tunes = st.fixture_tunes()
