@@ -41,6 +41,7 @@ static const char *TAG = "ui";
 #define TITLE_Y           -26
 #define TITLE_W           280    // at most 2 lines; checked against the disc at boot (title_check_fit)
 #define TITLE_SAFE_R      160    // no title corner further than this from the centre
+#define ARTIST_LIFT       6      // a tune with an artist: the title moves up this much, the artist line goes under it
 #define TIME_Y            34
 #define SUB_Y             78
 #define PAUSE_Y           -122
@@ -83,7 +84,7 @@ static const char *TAG = "ui";
 static lv_color_t speed_colour(uint8_t index, uint8_t count) { return lv_color_hex(speed_rgb(index, count)); }
 
 // Touched only from the LVGL task (timers and event callbacks).
-static lv_obj_t *s_scr, *s_title, *s_time, *s_sub, *s_icon, *s_pause;
+static lv_obj_t *s_scr, *s_title, *s_artist, *s_time, *s_sub, *s_icon, *s_pause;
 static lv_obj_t *s_tl, *s_tl_seg[TUNE_INDEX_MAX_MARKERS];
 static lv_obj_t *s_tl_notch[TUNE_INDEX_MAX_MARKERS];   // set: small dark nick where the partner takes over
 static uint8_t s_tl_count;
@@ -894,6 +895,20 @@ static void row_event(lv_event_t *e);
 static void set_pill_event(lv_event_t *e);
 static lv_obj_t *title_label(lv_obj_t *parent);
 
+// A tune page's line under the title when it isn't playing or a set: its artist, else how many speeds it has.
+static void list_sub_default(lv_obj_t *sub, const player_tune_brief_t *b)
+{
+    if (b->artist[0]) {
+        char shown[TUNE_INDEX_MAX_ARTIST + 1];
+        text_for_font(shown, sizeof(shown), b->artist);
+        lv_label_set_text(sub, shown);
+    } else if (b->speed_count > 1) {
+        lv_label_set_text_fmt(sub, "%u speeds", (unsigned)b->speed_count);
+    } else {
+        lv_label_set_text(sub, "");
+    }
+}
+
 static lv_obj_t *list_page(uint16_t i)
 {
     lv_obj_t *page = lv_obj_create(s_col);
@@ -947,9 +962,7 @@ static lv_obj_t *list_page(uint16_t i)
     lv_obj_set_user_data(sub, (void *)1);   // marks the line list_open rewrites ("Now playing")
     lv_obj_set_width(sub, 280);             // "then <partner>" can be long: cut with "..." inside the circle
     lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
-    if (b->speed_count > 1) {
-        lv_label_set_text_fmt(sub, "%u speeds", (unsigned)b->speed_count);
-    }
+    list_sub_default(sub, b);
     if (b->partner >= 0) {   // it has a partner in a set of two: Single | Set at the bottom
         lv_obj_t *pill = plain(page);
         lv_obj_set_size(pill, SET_PILL_W, SET_PILL_H);
@@ -1031,10 +1044,8 @@ static void list_mark_pages(void)
                 char shown[TUNE_INDEX_MAX_TITLE + 1];
                 text_for_font(shown, sizeof(shown), s_briefs[s_briefs[i].partner].title);
                 lv_label_set_text_fmt(ch, "then %s", shown);
-            } else if (s_briefs[i].speed_count > 1) {
-                lv_label_set_text_fmt(ch, "%u speeds", (unsigned)s_briefs[i].speed_count);
             } else {
-                lv_label_set_text(ch, "");
+                list_sub_default(ch, &s_briefs[i]);
             }
             lv_obj_set_style_text_color(ch, COL_DIM, 0);
         }
@@ -1307,6 +1318,27 @@ static lv_obj_t *title_label(lv_obj_t *parent)
     return t;
 }
 
+// Lines the title takes when wrapped at TITLE_W (at most 2 are shown).
+static int title_lines(const char *shown, lv_coord_t *width)
+{
+    lv_point_t sz;
+    lv_coord_t lh = lv_font_get_line_height(UI_FONT_TEXT);
+    lv_txt_get_size(&sz, shown, UI_FONT_TEXT, 0, 0, TITLE_W, LV_TEXT_FLAG_NONE);
+    if (width) {
+        *width = sz.x;
+    }
+    return (sz.y + lh - 1) / lh;
+}
+
+// Where the title's centre goes, and (with an artist) the artist line's centre: right under the title as wrapped.
+static lv_coord_t title_y(bool artist) { return artist ? TITLE_Y - ARTIST_LIFT : TITLE_Y; }
+static lv_coord_t artist_y(const char *shown_title)
+{
+    int lines = title_lines(shown_title, NULL);
+    lv_coord_t h = (lv_coord_t)((lines > 2 ? 2 : lines) * lv_font_get_line_height(UI_FONT_TEXT));
+    return (lv_coord_t)(title_y(true) + h / 2 + lv_font_get_line_height(UI_FONT_SMALL) / 2);
+}
+
 // Evidence that every title fits: wrapped at TITLE_W, how many lines, and how far the box's corners reach from the
 // centre (the disc inside the ring has radius RING_INNER_R).
 static void title_check_fit(uint16_t tunes)
@@ -1324,10 +1356,22 @@ static void title_check_fit(uint16_t tunes)
         }
         text_for_font(shown, sizeof(shown), b.title);
         lv_point_t sz;
-        lv_txt_get_size(&sz, shown, f, 0, 0, TITLE_W, LV_TEXT_FLAG_NONE);
-        int lines = (sz.y + lh - 1) / lh;
+        int lines = title_lines(shown, &sz.x);
         float h = (float)(lines > 2 ? 2 : lines) * lh;
-        float dx = sz.x / 2.0f, dy = -TITLE_Y + h / 2.0f;   // the top corners are the far ones
+        float dx = sz.x / 2.0f, dy = -title_y(b.artist[0]) + h / 2.0f;   // the top corners are the far ones
+        if (b.artist[0]) {
+            char a[TUNE_INDEX_MAX_ARTIST + 1];
+            text_for_font(a, sizeof(a), b.artist);
+            lv_point_t asz;
+            lv_txt_get_size(&asz, a, UI_FONT_SMALL, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            lv_coord_t ay = artist_y(shown);
+            ESP_LOGI(TAG,
+                     "artist \"%s\" under \"%s\" (%d line(s)): %d px wide%s, centre y %d, box %d..%d (time from %d)",
+                     b.artist, b.title, lines, (int)asz.x, asz.x > TITLE_W ? " (cut with ...)" : "", (int)ay,
+                     (int)(ay - lv_font_get_line_height(UI_FONT_SMALL) / 2),
+                     (int)(ay + lv_font_get_line_height(UI_FONT_SMALL) / 2),
+                     (int)(TIME_Y - lv_font_get_line_height(UI_FONT_TIME) / 2));
+        }
         float r = sqrtf(dx * dx + dy * dy);
         if (lines > 2) {
             too_long++;
@@ -1529,10 +1573,21 @@ static void ui_refresh(lv_timer_t *t)
     player_status_t st;
     player_status_get(&st);
 
-    if (first || strcmp(st.title, s_shown.title) != 0) {
+    if (first || strcmp(st.title, s_shown.title) != 0 || strcmp(st.artist, s_shown.artist) != 0) {
         char buf[TUNE_INDEX_MAX_TITLE + 1];
         text_for_font(buf, sizeof(buf), st.title);
         lv_label_set_text(s_title, buf);
+        bool has_artist = st.artist[0] != '\0';
+        lv_obj_align(s_title, LV_ALIGN_CENTER, 0, title_y(has_artist));
+        if (has_artist) {
+            char a[TUNE_INDEX_MAX_ARTIST + 1];
+            text_for_font(a, sizeof(a), st.artist);
+            lv_label_set_text(s_artist, a);
+            lv_obj_align(s_artist, LV_ALIGN_CENTER, 0, artist_y(buf));
+            lv_obj_clear_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (first || st.icon != s_shown.icon || st.colour != s_shown.colour) {
         // Tune theme: its icon in its colour (the only place the tune's colour appears).
@@ -1768,6 +1823,10 @@ void ui_start(int32_t volume)
     s_icon = label(s_scr, UI_FONT_ICON, COL_ACCENT, ICON_Y);
 #endif
     s_title = title_label(s_scr);
+    s_artist = label(s_scr, UI_FONT_SMALL, COL_DIM, 0);   // placed under the title by ui_refresh
+    lv_obj_set_width(s_artist, TITLE_W);
+    lv_label_set_long_mode(s_artist, LV_LABEL_LONG_DOT);
+    lv_obj_add_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
     s_time = label(s_scr, UI_FONT_TIME, COL_TEXT, TIME_Y);
     s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, SUB_Y);
 

@@ -34,6 +34,15 @@ colour: #2EC4B6
   from its title, the same every time.
 - Run `./sync-tunes` after changing either.
 
+A third optional line names who plays it; it shows under the title on the board:
+
+```
+artist: Sharon Shannon
+```
+
+Without it, sync-tunes uses the recording's own artist tag (bought tracks have one, voice memos don't). An empty
+`artist:` line shows none.
+
 ## Sets of two
 
 `markers/sets.txt` pairs tunes that are played together, one pair per line:
@@ -49,3 +58,23 @@ Clare Jig + Nóra Chríonna
   then its partner's slow play, then both medium plays, and so on. If the two have different numbers of plays, the
   set uses as many as both have (first with first, last with last).
 - Run `./sync-tunes` after changing the file.
+
+## Another board's tunes (`--library`)
+
+A second board (Dad's) gets its own folder of recordings and markers:
+
+- `recordings/scottish_tunes/`: the tracks (`.mp3` or `.m4a`; the file name is the title shown, so rename
+  `Artist - Title (SPOTISAVER).mp3` to `Title.mp3`).
+- `markers/scottish_tunes/library.txt`: how its tunes are made:
+
+  ```
+  speeds: 75 100
+  stretch: rubberband
+  ```
+
+  Each recording becomes one tune: the whole track slowed to 75 % (same pitch), 2 s of silence, then the
+  original. The board shows them as Slow and Fast. Start times are worked out exactly, so there is nothing to mark.
+  75 % with Rubber Band won a blind listening test (2026-12-03). Needs `brew install rubberband`.
+- `markers/scottish_tunes/<title>.txt` is optional and may only set `icon:`, `colour:` and `artist:`.
+- `./sync-tunes --library scottish_tunes` writes them to the SD card of the board that is plugged in, so check
+  which board it is. `./sync-tunes` alone still writes your own tunes.

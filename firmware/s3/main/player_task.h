@@ -11,6 +11,7 @@
 // play 2s and so on, as one longer "program" (logic/program.h). Times and speeds below are then the set's.
 typedef struct {
     char title[TUNE_INDEX_MAX_TITLE + 1];   // UTF-8 (or an error message); in a set, the tune being heard
+    char artist[TUNE_INDEX_MAX_ARTIST + 1]; // UTF-8, "" if none; of the tune being heard
     uint32_t tune_id;                       // the chosen tune (in a set: the one that plays first)
     uint16_t icon;                          // FontAwesome code point (tools/icons.txt) of the tune being heard
     uint32_t colour;                        // its theme colour 0xRRGGBB
@@ -41,6 +42,7 @@ void player_status_get(player_status_t *out);   // consistent snapshot
 // Tune list for the UI (valid once tune_count in the status is > 0; the index never changes after that).
 typedef struct {
     char title[TUNE_INDEX_MAX_TITLE + 1];   // UTF-8
+    char artist[TUNE_INDEX_MAX_ARTIST + 1]; // UTF-8, "" if none
     uint32_t colour;                        // 0xRRGGBB
     uint16_t icon;                          // FontAwesome code point
     uint32_t total_ms;

@@ -119,6 +119,7 @@ bool player_tune_brief(uint16_t tune, player_tune_brief_t *out)
     speed_t sp;
     speed_at(&t, 0, &sp);
     strlcpy(out->title, t.title, sizeof(out->title));
+    strlcpy(out->artist, t.artist, sizeof(out->artist));
     out->colour = t.colour;
     out->icon = t.icon;
     out->total_ms = (uint32_t)((uint64_t)t.total_samples * 1000u / t.sample_rate);
@@ -164,6 +165,7 @@ static void status_update(bool title)
     taskENTER_CRITICAL(&s_lock);
     if (new_title) {
         strlcpy(s_status.title, t->title, sizeof(s_status.title));
+        strlcpy(s_status.artist, t->artist, sizeof(s_status.artist));
     }
     s_status.tune_id = s_part[0].tune_id;
     s_status.icon = t->icon;
@@ -197,6 +199,7 @@ static void status_error(const char *msg)
 {
     taskENTER_CRITICAL(&s_lock);
     strlcpy(s_status.title, msg, sizeof(s_status.title));
+    s_status.artist[0] = '\0';
     s_status.state = PLAYER_ERROR;
     taskEXIT_CRITICAL(&s_lock);
 }

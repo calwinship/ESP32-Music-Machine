@@ -15,7 +15,9 @@ in progress; factory image backed up, `docs/backups.md`).
 - `./sync-tunes [--wipe-card] [--built-in] [--no-flash]`: `recordings/*.m4a` → MP3 +
   `INDEX.BIN` → FAT image → **SD card** (default, 96 kbps, own FAT16 builder, written through the running firmware over
   USB: `tools/board_link.py`, ~0.3 MB/s) or, with `--built-in`, **only** the S3 `tunes` flash partition (32 kbps,
-  fatfsgen + parttool, ~2–3 min). A card without tunes is only erased with `--wipe-card`. Cache/images in `build-tunes/`
+  fatfsgen + parttool, ~2–3 min). A card without tunes is only erased with `--wipe-card`. Cache/images in `build-tunes/`.
+  `--library NAME`: another board's tunes from `recordings/NAME/` + `markers/NAME/` (Dad's board: `scottish_tunes`,
+  bought MP3s; its `library.txt` `speeds: 75 100` renders slow + full speed with Rubber Band, exact starts)
 - `./mark "<title>" [--all]`: interactive (afplay): check / re-tap each play start by ear; rewrites the markers file
   (keeps icon/colour) only after the user confirms. Needs a person at the keyboard: don't run it yourself (it plays audio)
 - `. tools/idf_env.sh`: ESP-IDF shell for manual `idf.py` use
@@ -54,7 +56,8 @@ in progress; factory image backed up, `docs/backups.md`).
   play start (play 1 by loudness, later plays by tempo: `propose_play_starts`, measured on the 16 hand-set files) and
   writes it automatically (user's request, 2026-11-26). Existing files: changed only by the user (`./mark` or by hand);
   **never overwrite or edit one without asking.** Format: `markers/README.md`
-- `markers/` files may also set `icon:` (name from `tools/icons.txt`) and `colour: #RRGGBB`; both go into INDEX.BIN
+- `markers/` files may also set `icon:` (name from `tools/icons.txt`), `colour: #RRGGBB` and `artist:` (default: the
+  recording's artist tag); all go into INDEX.BIN (v4 added the artist, shown under the title; firmware reads v2-v4)
 - `markers/sets.txt` (git-tracked, the user's): sets of two, `Title A + Title B` per line; INDEX.BIN v3 stores each
   tune's partner (firmware still reads v2). The chosen tune plays first; section N = A play N then B play N, 300 ms
   pause between; uneven play counts keep first/last. Single | Set on a paired tune's list page; resume keeps the mode

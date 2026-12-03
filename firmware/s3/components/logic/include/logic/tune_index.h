@@ -1,4 +1,4 @@
-// INDEX.BIN parser (plain C, no ESP-IDF headers; host-tested against tests/host/fixtures/index_v2.bin).
+// INDEX.BIN parser (plain C, no ESP-IDF headers; host-tested against tests/host/fixtures/index_v*.bin).
 // The format is written by tools/sync_tunes.py (write_index): little-endian, CRC32 at the end. tune_index_open()
 // checks every byte the getters will read, so a corrupt or truncated file is rejected up front.
 #pragma once
@@ -10,9 +10,11 @@
 extern "C" {
 #endif
 
-#define TUNE_INDEX_VERSION     3   // v2 added icon + colour, v3 the partner (sets of two); v2 is still read
+#define TUNE_INDEX_VERSION     4   // v2 added icon + colour, v3 the partner (sets of two), v4 the artist;
+                                   // v2 and v3 are still read
 #define TUNE_INDEX_MAX_MARKERS 8
 #define TUNE_INDEX_MAX_TITLE   100   // bytes of UTF-8
+#define TUNE_INDEX_MAX_ARTIST  64    // bytes of UTF-8
 #define TUNE_INDEX_MAX_NAME    12    // 8.3 file name
 
 typedef enum {
@@ -27,7 +29,7 @@ typedef struct {
     const uint8_t *data;     // caller keeps the buffer alive
     size_t len;
     uint16_t count;
-    uint16_t version;        // 2 or 3
+    uint16_t version;        // 2, 3 or 4
 } tune_index_t;
 
 typedef struct {
@@ -45,6 +47,7 @@ typedef struct {
     uint32_t partner_id;         // tune ID of its partner in a set of two (markers/sets.txt); 0 = none
     char file_name[TUNE_INDEX_MAX_NAME + 1];
     char title[TUNE_INDEX_MAX_TITLE + 1];
+    char artist[TUNE_INDEX_MAX_ARTIST + 1];   // "" if none (and in v2/v3 files)
     uint32_t markers_ms[TUNE_INDEX_MAX_MARKERS];  // start of each play, increasing
     const uint8_t *seconds;      // seconds_count x {u32 byte offset, u32 frame}; read with tune_second()
 } tune_info_t;

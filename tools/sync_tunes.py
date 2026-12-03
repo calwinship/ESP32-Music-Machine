@@ -3,10 +3,14 @@
 (default) or, with --built-in, to ONLY the S3's `tunes` flash partition.
 
 Run through ./sync-tunes (IDF Python env). Steps:
-  1. recordings/*.m4a -> title (file name, trimmed, NFC) and a stable tune ID (FNV-1a of the normalised title).
+  1. recordings/*.m4a|.mp3 -> title (file name, trimmed, NFC) and a stable tune ID (FNV-1a of the normalised title).
+     --library NAME: recordings/NAME/ and markers/NAME/ instead (another board's tunes). If markers/NAME/library.txt
+     gives `speeds:`, each recording becomes one tune: every speed in turn (time-stretched, same pitch), so the
+     start of each play is known exactly and nothing is guessed.
   2. ffmpeg -> MP3 CBR mono (cached in build-tunes/cache). Our own parser walks the frames, drops the Info/LAME frame
      and records, for every second, where decoding must start so that seeking to any sample in it is exact.
-  3. markers/<title>.txt (git-tracked) gives the start time of each play; markers/sets.txt pairs tunes into sets of
+  3. markers/<title>.txt (git-tracked) gives the start time of each play (and icon, colour, artist; without an
+     `artist:` line the recording's own artist tag is used); markers/sets.txt pairs tunes into sets of
      two (written into INDEX.BIN as each tune's partner). Missing file -> sync-tunes guesses every
      play's start (play 1 by loudness, later plays by tempo) and writes the file; it never changes an existing file.
      ./mark "<title>" (tools/mark.py) checks or re-taps the starts by ear.
@@ -24,6 +28,7 @@ Only the Python standard library is used here, so tests/host/test_sync_tunes.py 
 import argparse
 import datetime
 import hashlib
+import json
 import math
 import os
 import re
@@ -31,6 +36,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import zlib
@@ -46,7 +52,7 @@ PARTITIONS_CSV = ROOT / 'firmware' / 's3' / 'partitions.csv'
 PARTITION_NAME = 'tunes'
 ICONS_FILE = ROOT / 'tools' / 'icons.txt'
 DEFAULT_ICON = 'music'
-RECORDING_EXTS = ('.m4a',)
+RECORDING_EXTS = ('.m4a', '.mp3')
 
 # Tune format: MP3 CBR mono (listening test 2026-11-15). Bitrate: SD card 96 kbps (blind test 2026-11-25 ranked
 # 96 > 64 > 48 > 32, "all pretty much the same"); built-in flash 32 kbps, which is what fits the partition.
@@ -62,17 +68,19 @@ CHANNELS = 1
 MP3_DECODER_DELAY = 529     # samples every MP3 decoder adds on top of the LAME tag's encoder delay (ffmpeg, LAME)
 MAX_MARKERS = 8
 MAX_TITLE_BYTES = 100
+MAX_ARTIST_BYTES = 64
 SECTOR = 4096               # FAT sector = flash sector, as IDF's fatfs_create_rawflash_image uses
 SD_SECTOR = 512             # FAT sector on the SD card = the card's sector (FatFs needs them equal)
 ROOT_ENTRIES = 512          # fatfsgen default
 FAT12_MAX_CLUSTERS = 4085   # FatFs: <= this many clusters is FAT12
 
 INDEX_MAGIC = b'TIDX'
-INDEX_VERSION = 3                                   # v3 added the partner (sets of two)
+INDEX_VERSION = 4                                   # v3 added the partner (sets of two), v4 the artist
 CODEC_MP3 = 1
 INDEX_HEADER = struct.Struct('<4sHHB3xI')            # magic, version, tune count, codec, total length (incl. CRC)
 INDEX_RECORD = {2: struct.Struct('<IIIIIHHHBBBBHI'),  # see write_index()
-                3: struct.Struct('<IIIIIHHHBBBBHII')}
+                3: struct.Struct('<IIIIIHHHBBBBHII'),
+                4: struct.Struct('<IIIIIHHHBBBBHIIB3x')}
 INDEX_SECOND = struct.Struct('<II')                 # byte offset, frame number where decoding starts
 
 
@@ -161,6 +169,7 @@ class TuneFile:
     starts: list
     icon: str = None      # name from tools/icons.txt
     colour: int = None    # 0xRRGGBB
+    artist: str = None    # shown under the title; None = the recording's own artist tag, if any
 
 
 _KEY_RE = re.compile(r'^([A-Za-z]+)\s*:\s*(.*)$')
@@ -168,8 +177,9 @@ _COLOUR_RE = re.compile(r'^#?([0-9A-Fa-f]{6})$')
 
 
 def parse_tune_file(text, duration_ms, where, icons=None):
-    """Strictly parse markers/<title>.txt: one start time per line, plus optional `icon: <name>` and
-    `colour: #RRGGBB` lines (`color` also accepted); '#' followed by a space or at line start is a comment.
+    """Strictly parse markers/<title>.txt: one start time per line, plus optional `icon: <name>`,
+    `colour: #RRGGBB` (`color` also accepted) and `artist: <name>` lines (`artist:` with nothing after it hides the
+    recording's own artist); '#' followed by a space or at line start is a comment.
     icons = load_icons() to check icon names (None skips the check)."""
     out = TuneFile(starts=[])
     starts = out.starts
@@ -194,8 +204,14 @@ def parse_tune_file(text, duration_ms, where, icons=None):
                 if not m:
                     raise SyncError(f'{where}:{lineno}: colour must look like #2EC4B6')
                 out.colour = int(m.group(1), 16)
+            elif name == 'artist':
+                if out.artist is not None:
+                    raise SyncError(f'{where}:{lineno}: artist given twice')
+                out.artist = clean_artist(value)
+                if len(out.artist.encode('utf-8')) > MAX_ARTIST_BYTES:
+                    raise SyncError(f'{where}:{lineno}: artist longer than {MAX_ARTIST_BYTES} bytes')
             else:
-                raise SyncError(f'{where}:{lineno}: unknown setting {name!r} (icon, colour)')
+                raise SyncError(f'{where}:{lineno}: unknown setting {name!r} (icon, colour, artist)')
             continue
         try:
             ms = parse_time_ms(line)
@@ -209,6 +225,17 @@ def parse_tune_file(text, duration_ms, where, icons=None):
     if len(starts) > MAX_MARKERS:
         raise SyncError(f'{where}: {len(starts)} start times; at most {MAX_MARKERS}')
     return out
+
+
+def clean_artist(text):
+    """Artist as shown: NFC, whitespace runs collapsed, 'A / B / C' (how tags list several) -> 'A, B, C'."""
+    text = ' '.join(unicodedata.normalize('NFC', text).split())
+    return ', '.join(part.strip() for part in text.split(' / ') if part.strip())
+
+
+def fit_bytes(text, limit):
+    """text cut to at most `limit` UTF-8 bytes, on a character boundary."""
+    return text.encode('utf-8')[:limit].decode('utf-8', errors='ignore')
 
 
 def parse_markers(text, duration_ms, where):
@@ -233,7 +260,7 @@ def find_marker_files(markers_dir):
     if not markers_dir.is_dir():
         return found
     for p in sorted(markers_dir.glob('*.txt')):
-        if p.name == SETS_FILE:
+        if p.name in (SETS_FILE, LIBRARY_FILE):
             continue
         key = tune_key(p.stem)
         if key in found:
@@ -285,6 +312,84 @@ def set_plays(a_plays, b_plays):
     k = min(a_plays, b_plays)
     pick = lambda n: [n - 1 if j == k - 1 and k > 1 else j for j in range(k)]  # noqa: E731
     return pick(a_plays), pick(b_plays)
+
+
+# ---------------------------------------------------------------- libraries (one per board)
+
+LIBRARY_FILE = 'library.txt'   # in markers/<library>/: how that library's tunes are made
+STRETCHES = ('rubberband', 'atempo')
+SPEED_GAP_MS = 2000            # silence between the speeds of a tune made from speeds:
+
+
+@dataclass
+class Library:
+    speeds: list                   # percent of the recording's tempo, slowest first; 100 = the recording itself
+    stretch: str = 'rubberband'    # time-stretch that keeps the pitch (listening test 2026-12-03: rubberband)
+
+
+def library_dirs(name):
+    """--library NAME -> (recordings dir, markers dir). None -> the user's own library (recordings/, markers/)."""
+    if name is None:
+        return RECORDINGS, MARKERS
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', name) or name == 'not-synced':
+        raise SyncError(f'library {name!r}: use the name of a folder in recordings/ (letters, digits, _ and -)')
+    rec = RECORDINGS / name
+    if not rec.is_dir():
+        raise SyncError(f'library {name!r}: no folder {rec.relative_to(ROOT)}')
+    return rec, MARKERS / name
+
+
+def parse_library(text, where):
+    """markers/<library>/library.txt:
+         speeds: 75 100        percent of the recording's tempo, slowest first (2 to 8 of them, 25..100)
+         stretch: rubberband   or atempo (ffmpeg's)
+    '#' starts a comment. Every recording then becomes one tune: each speed in turn, SPEED_GAP_MS apart."""
+    speeds, stretch = None, None
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        key = _KEY_RE.match(line)
+        if not key:
+            raise SyncError(f'{where}:{lineno}: write a setting as "name: value" (speeds, stretch)')
+        name, value = key.group(1).lower(), key.group(2).strip()
+        if name == 'speeds':
+            if speeds is not None:
+                raise SyncError(f'{where}:{lineno}: speeds given twice')
+            try:
+                speeds = [int(v.rstrip('%')) for v in value.replace(',', ' ').split()]
+            except ValueError:
+                raise SyncError(f'{where}:{lineno}: speeds are whole percentages, e.g. "speeds: 75 100"') from None
+            if not 2 <= len(speeds) <= MAX_MARKERS:
+                raise SyncError(f'{where}:{lineno}: give 2 to {MAX_MARKERS} speeds')
+            if any(not 25 <= v <= 100 for v in speeds):
+                raise SyncError(f'{where}:{lineno}: each speed must be 25 to 100 (%)')
+            if any(b <= a for a, b in zip(speeds, speeds[1:])):
+                raise SyncError(f'{where}:{lineno}: speeds go slowest first, each faster than the one before')
+        elif name == 'stretch':
+            if stretch is not None:
+                raise SyncError(f'{where}:{lineno}: stretch given twice')
+            if value.lower() not in STRETCHES:
+                raise SyncError(f'{where}:{lineno}: stretch is one of {", ".join(STRETCHES)}')
+            stretch = value.lower()
+        else:
+            raise SyncError(f'{where}:{lineno}: unknown setting {name!r} (speeds, stretch)')
+    if speeds is None:
+        raise SyncError(f'{where}: no "speeds:" line')
+    return Library(speeds=speeds, stretch=stretch or 'rubberband')
+
+
+def speed_starts(lengths, sample_rate, gap_ms=SPEED_GAP_MS):
+    """Sample counts of each speed's audio -> (start of each speed in ms, total samples), gap_ms of silence between.
+    Starts are rounded up so that each lies inside its own speed, never in the gap before it."""
+    gap = sample_rate * gap_ms // 1000
+    starts, pos = [], 0
+    for i, n in enumerate(lengths):
+        if i:
+            pos += gap
+        starts.append(-(-pos * 1000 // sample_rate))
+        pos += n
+    return starts, pos
 
 
 def write_new_file(path, text):
@@ -619,28 +724,36 @@ class IndexTune:
     icon: int = 0xF001       # FontAwesome codepoint (tools/icons.txt)
     colour: int = 0x6BADFF   # 0xRRGGBB
     partner_id: int = 0      # tune ID of its partner in a set of two (0 = none; v3)
+    artist: str = ''         # shown under the title ('' = none; v4)
 
 
 def write_index(tunes, version=INDEX_VERSION):
     """Little-endian. Header (16 B) | records | CRC32 (zlib) of everything before it.
     Record: u32 record_len, u32 tune_id, u32 sample_rate, u32 total_samples, u32 file_bytes, u16 delay,
     u16 samples_per_frame, u16 seconds_count, u8 channels, u8 marker_count, u8 file_name_len, u8 title_len,
-    u16 icon (FontAwesome codepoint), u32 colour (0x00RRGGBB), [v3: u32 partner_id], file name (ASCII), title (UTF-8),
-    u32 marker ms x marker_count, {u32 offset, u32 frame} x seconds. (v1 had u16 reserved and no colour.)
-    version=2 only writes the old golden test fixture."""
+    u16 icon (FontAwesome codepoint), u32 colour (0x00RRGGBB), [v3: u32 partner_id], [v4: u8 artist_len, 3 zero
+    bytes], file name (ASCII), title (UTF-8), [v4: artist (UTF-8)], u32 marker ms x marker_count,
+    {u32 offset, u32 frame} x seconds. (v1 had u16 reserved and no colour.)
+    version=2 and 3 only write the old golden test fixtures."""
     record = INDEX_RECORD[version]
     body = b''
     for t in tunes:
         name, title = t.file_name.encode('ascii'), t.title.encode('utf-8')
+        artist = t.artist.encode('utf-8') if version >= 4 else b''
+        if version < 4 and t.artist:
+            raise SyncError(f'{t.title}: index v{version} has no artist')
         if (len(title) > MAX_TITLE_BYTES or len(name) > 12 or len(t.markers_ms) > MAX_MARKERS
+                or len(artist) > MAX_ARTIST_BYTES or b'\0' in title + artist
                 or not 0xE000 <= t.icon <= 0xF8FF or not 0 <= t.colour <= 0xFFFFFF):
-            raise SyncError(f'{t.title}: title, file name or marker list too long for the index')
-        tail = name + title + b''.join(struct.pack('<I', m) for m in t.markers_ms)
+            raise SyncError(f'{t.title}: title, artist, file name or marker list too long for the index')
+        tail = name + title + artist + b''.join(struct.pack('<I', m) for m in t.markers_ms)
         tail += b''.join(INDEX_SECOND.pack(off, fr) for off, fr in t.seconds)
         rec_len = record.size + len(tail)
         fields = [rec_len, t.tune_id, t.sample_rate, t.total_samples, t.file_bytes, t.delay, t.samples_per_frame,
                   len(t.seconds), t.channels, len(t.markers_ms), len(name), len(title), t.icon, t.colour]
-        body += record.pack(*fields + ([t.partner_id] if version >= 3 else [])) + tail
+        fields += [t.partner_id] if version >= 3 else []
+        fields += [len(artist)] if version >= 4 else []
+        body += record.pack(*fields) + tail
     total = INDEX_HEADER.size + len(body) + 4
     data = INDEX_HEADER.pack(INDEX_MAGIC, version, len(tunes), CODEC_MP3, total) + body
     return data + struct.pack('<I', zlib.crc32(data))
@@ -657,16 +770,19 @@ def read_index(data):
     pos, tunes = INDEX_HEADER.size, []
     for _ in range(count):
         (rec_len, tid, sr, total_samples, file_bytes, delay, spf, n_sec, ch, n_mark, name_len, title_len,
-         icon, colour, *partner) = record.unpack_from(data, pos)
+         icon, colour, *extra) = record.unpack_from(data, pos)
+        partner = extra[0] if version >= 3 else 0
+        artist_len = extra[1] if version >= 4 else 0
         p = pos + record.size
         name = data[p:p + name_len].decode('ascii'); p += name_len
         title = data[p:p + title_len].decode('utf-8'); p += title_len
+        artist = data[p:p + artist_len].decode('utf-8'); p += artist_len
         markers = list(struct.unpack_from(f'<{n_mark}I', data, p)); p += 4 * n_mark
         seconds = [INDEX_SECOND.unpack_from(data, p + 8 * i) for i in range(n_sec)]; p += 8 * n_sec
         if p - pos != rec_len:
             raise SyncError('index: record length mismatch')
         tunes.append(IndexTune(tid, title, name, sr, ch, total_samples, file_bytes, delay, spf, markers, seconds,
-                               icon, colour, partner[0] if partner else 0))
+                               icon, colour, partner, artist))
         pos = p
     if pos != len(data) - 4:
         raise SyncError('index: trailing bytes')
@@ -675,12 +791,12 @@ def read_index(data):
 
 def fixture_tunes(version=INDEX_VERSION):
     """Fixed data for tests/host/fixtures/index_v<version>.bin, which the C index parser (components/logic) also
-    reads. v3: the two tunes are a set."""
+    reads. v3: the two tunes are a set. v4: the first has an artist."""
     clare, nora = tune_id('Clare Jig'), tune_id('Nóra Chríonna')
     return [
         IndexTune(clare, 'Clare Jig', 'T01.MP3', 32000, 1, 96000, 432 * 2, 1105, 1152,
                   [500, 2000], [(0, 0), (144, 1), (288, 2)], icon=0xF06C, colour=0x2EC4B6,
-                  partner_id=nora if version >= 3 else 0),
+                  partner_id=nora if version >= 3 else 0, artist='Máirtín O\'Connor' if version >= 4 else ''),
         IndexTune(nora, 'Nóra Chríonna', 'T02.MP3', 32000, 1, 16000, 288, 1105, 1152,
                   [], [(0, 0)], icon=0xF186, colour=0xB388FF, partner_id=clare if version >= 3 else 0),
     ]
@@ -819,6 +935,87 @@ def encode(src, cache_dir, bitrate_kbps=FLASH_BITRATE_KBPS, sample_rate=FLASH_SA
     return out.read_bytes()
 
 
+def recording_artist(path):
+    """The recording's own artist tag (bought tracks have one, voice memos don't), cleaned up; '' if none."""
+    out = run(['ffprobe', '-v', 'error', '-show_entries', 'format_tags=artist', '-of', 'default=nw=1:nk=1',
+               str(path)])
+    return fit_bytes(clean_artist(out.strip()), MAX_ARTIST_BYTES)
+
+
+def wav_frames(path):
+    """Number of sample frames in a WAV file (any sample format: walks the RIFF chunks)."""
+    data = path.read_bytes()
+    if data[:4] != b'RIFF' or data[8:12] != b'WAVE':
+        raise SyncError(f'{path.name}: not a WAV file')
+    pos, block = 12, None
+    while pos + 8 <= len(data):
+        cid, size = data[pos:pos + 4], struct.unpack_from('<I', data, pos + 4)[0]
+        if cid == b'fmt ':
+            block = struct.unpack_from('<H', data, pos + 8 + 12)[0]
+        elif cid == b'data':
+            if not block:
+                break
+            return min(size, len(data) - pos - 8) // block
+        pos += 8 + size + (size & 1)
+    raise SyncError(f'{path.name}: WAV without fmt/data')
+
+
+def stretch_wav(src, dst, percent, how):
+    """src WAV -> dst WAV at `percent` of the tempo, same pitch."""
+    if how == 'rubberband':
+        if not shutil.which('rubberband'):
+            raise SyncError('rubberband not found: brew install rubberband (or "stretch: atempo" in library.txt)')
+        run(['rubberband', '-3', '-q', '-T', f'{percent / 100:.6f}', str(src), str(dst)])
+    else:
+        run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src), '-af', f'atempo={percent / 100:.6f}',
+             '-c:a', 'pcm_f32le', str(dst)])
+
+
+def encode_speeds(src, library, cache_dir, bitrate_kbps, sample_rate):
+    """recording -> (MP3 bytes, start of each speed in ms): every speed in library.speeds in turn, slowest first,
+    SPEED_GAP_MS of silence between. Cached by content + settings (the starts in a .json next to the MP3).
+    Everything is turned down 1 dB first: time-stretching (and MP3) can push a loud master's peaks past full scale."""
+    settings = (f'speeds {library.speeds} {library.stretch} gap {SPEED_GAP_MS} -1dB '
+                f'mp3 cbr {bitrate_kbps}k {sample_rate}Hz {CHANNELS}ch v1')
+    h = hashlib.sha256(settings.encode())
+    with open(src, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    out, meta = cache_dir / f'{h.hexdigest()[:24]}.mp3', cache_dir / f'{h.hexdigest()[:24]}.json'
+    if not (out.exists() and meta.exists()):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            base = d / 'speed100.wav'
+            run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src), '-vn', '-ac', str(CHANNELS),
+                 '-ar', str(sample_rate), '-af', 'volume=-1dB', '-c:a', 'pcm_f32le', str(base)])
+            parts = []
+            for pct in library.speeds:
+                part = base if pct == 100 else d / f'speed{pct}.wav'
+                if pct != 100:
+                    stretch_wav(base, part, pct, library.stretch)
+                parts.append(part)
+            lengths = [wav_frames(x) for x in parts]
+            gap_s = f'{SPEED_GAP_MS / 1000:g}'
+            cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y']
+            for i, part in enumerate(parts):
+                if i:
+                    cmd += ['-f', 'lavfi', '-t', gap_s, '-i', f'anullsrc=r={sample_rate}:cl=mono']
+                cmd += ['-i', str(part)]
+            n_inputs = 2 * len(parts) - 1
+            labels = ''.join(f'[{i}:a]' for i in range(n_inputs))
+            tmp = out.with_suffix('.tmp.mp3')
+            run(cmd + ['-filter_complex', f'{labels}concat=n={n_inputs}:v=0:a=1[out]', '-map', '[out]',
+                       '-ac', str(CHANNELS), '-ar', str(sample_rate), '-c:a', 'libmp3lame',
+                       '-b:a', f'{bitrate_kbps}k', '-id3v2_version', '0', '-write_id3v1', '0', '-map_metadata', '-1',
+                       str(tmp)])
+            meta.write_text(json.dumps({'lengths': lengths}))
+            tmp.rename(out)
+    lengths = json.loads(meta.read_text())['lengths']
+    starts, total = speed_starts(lengths, sample_rate)
+    return out.read_bytes(), starts, total
+
+
 @dataclass
 class Tune:
     src: Path
@@ -830,6 +1027,7 @@ class Tune:
     colour: int = None
     marker_file: Path = None
     partner_id: int = 0
+    artist: str = ''
 
 
 def scan(recordings_dir):
@@ -925,37 +1123,55 @@ def main(argv=None):
                     help=f'write the built-in flash `tunes` partition ({FLASH_BITRATE_KBPS} kbps, '
                          f'{FLASH_SAMPLE_RATE / 1000:g} kHz) instead of the SD card ({SD_BITRATE_KBPS} kbps, '
                          f'{SD_SAMPLE_RATE / 1000:g} kHz)')
+    ap.add_argument('--library', metavar='NAME',
+                    help='sync recordings/NAME/ (markers in markers/NAME/) instead of your own tunes: for another '
+                         'board. markers/NAME/library.txt can make each recording into slow + full speed')
     ap.add_argument('--wipe-card', action='store_true',
                     help='allow erasing an SD card that does not hold tunes yet (a new card)')
     ap.add_argument('--write-test-fixture', metavar='PATH', help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     if args.write_test_fixture:   # index_v2.bin or index_v3.bin
-        version = 2 if 'v2' in Path(args.write_test_fixture).name else INDEX_VERSION
+        version = int(re.search(r'v(\d+)', Path(args.write_test_fixture).name).group(1))
         Path(args.write_test_fixture).write_bytes(write_index(fixture_tunes(version), version))
         return 0
 
     to_card = not args.built_in
     kbps = SD_BITRATE_KBPS if to_card else FLASH_BITRATE_KBPS
     rate = SD_SAMPLE_RATE if to_card else FLASH_SAMPLE_RATE
-    tunes, ignored = scan(RECORDINGS)
+    recordings, markers = library_dirs(args.library)
+    rel_markers = markers.relative_to(ROOT)
+    build = BUILD / args.library if args.library else BUILD
+    library_path = markers / LIBRARY_FILE
+    library = (parse_library(library_path.read_text(encoding='utf-8'), f'{rel_markers}/{LIBRARY_FILE}')
+               if library_path.exists() else None)
+    if args.library:
+        print(f'sync-tunes: library "{args.library}" ({recordings.relative_to(ROOT)}/)'
+              + (f': speeds {", ".join(f"{v} %" for v in library.speeds)} ({library.stretch})' if library else ''))
+    tunes, ignored = scan(recordings)
     if not tunes:
-        raise SyncError(f'no {"/".join(RECORDING_EXTS)} files in {RECORDINGS}')
+        raise SyncError(f'no {"/".join(RECORDING_EXTS)} files in {recordings}')
     for name in ignored:
         print(f'note: ignoring {name} (not {"/".join(RECORDING_EXTS)})')
 
-    # 1. encode + parse
+    # 1. encode + parse (a library with speeds: each speed in turn, so the play starts are known exactly)
     for t in tunes:
-        t.stream = parse_mp3(encode(t.src, BUILD / 'cache', kbps, rate))
+        if library:
+            print(f'speeds: "{t.title}"...', flush=True)
+            audio, t.markers_ms, want = encode_speeds(t.src, library, BUILD / 'cache', kbps, rate)
+            t.stream = parse_mp3(audio)
+        else:
+            t.stream = parse_mp3(encode(t.src, BUILD / 'cache', kbps, rate))
+            want = round(source_duration_s(t.src) * rate)
         if (t.stream.sample_rate, t.stream.channels, t.stream.bitrate_kbps) != (rate, CHANNELS, kbps):
             raise SyncError(f'{t.title}: encoder produced an unexpected format')
-        src_s, got_s = source_duration_s(t.src), t.stream.total_samples / rate
-        if abs(src_s - got_s) > 0.05:
-            raise SyncError(f'{t.title}: duration {got_s:.3f} s after encoding vs {src_s:.3f} s source')
+        if abs(want - t.stream.total_samples) > 0.05 * rate:
+            raise SyncError(f'{t.title}: duration {t.stream.total_samples / rate:.3f} s after encoding vs '
+                            f'{want / rate:.3f} s expected')
 
-    # 2. markers, icon, colour
+    # 2. markers, icon, colour, artist
     icons = load_icons()
-    marker_files = find_marker_files(MARKERS)
+    marker_files = find_marker_files(markers)
     keys = {tune_key(t.title) for t in tunes}
     today = datetime.date.today().isoformat()
     new_markers = []
@@ -964,11 +1180,19 @@ def main(argv=None):
         duration_ms = t.stream.total_samples * 1000 // rate
         if key in marker_files:
             t.marker_file = marker_files[key]
-            tf = parse_tune_file(t.marker_file.read_text(encoding='utf-8'), duration_ms,
-                                 f'markers/{t.marker_file.name}', icons)
-            t.markers_ms = tf.starts
+            where = f'{rel_markers}/{t.marker_file.name}'
+            tf = parse_tune_file(t.marker_file.read_text(encoding='utf-8'), duration_ms, where, icons)
+            if library and tf.starts:
+                raise SyncError(f'{where}: start times come from "speeds:" in {rel_markers}/{LIBRARY_FILE}; '
+                                'in this library a tune\'s file can only set icon, colour and artist')
+            if not library:
+                t.markers_ms = tf.starts
             t.icon = tf.icon or DEFAULT_ICON
             t.colour = tf.colour
+            t.artist = tf.artist if tf.artist is not None else recording_artist(t.src)
+            continue
+        t.artist = recording_artist(t.src)
+        if library:
             continue
         t.markers_ms = []
         play1 = propose_play1_start(loudness_envelope(t.src))
@@ -977,15 +1201,16 @@ def main(argv=None):
             continue
         print(f'markers: "{t.title}": new recording, finding where each play starts...', flush=True)
         starts = [ms for ms in propose_play_starts(onset_strength(t.src), play1) if ms < duration_ms]
-        path = MARKERS / f'{t.title}.txt'
+        path = markers / f'{t.title}.txt'
         write_new_file(path, marker_file_text(t.title, starts, today))
         t.marker_file, t.markers_ms = path, starts
         new_markers.append(t)
     orphans = sorted(p.name for k, p in marker_files.items() if k not in keys)
 
     # 2b. sets of two (markers/sets.txt)
-    sets_path = MARKERS / SETS_FILE
-    pairs = parse_sets(sets_path.read_text(encoding='utf-8'), f'markers/{SETS_FILE}') if sets_path.exists() else []
+    sets_path = markers / SETS_FILE
+    pairs = (parse_sets(sets_path.read_text(encoding='utf-8'), f'{rel_markers}/{SETS_FILE}')
+             if sets_path.exists() else [])
     partner, waiting = resolve_sets(pairs, [t.title for t in tunes])
     by_key = {tune_key(t.title): t for t in tunes}
     for t in tunes:
@@ -997,7 +1222,8 @@ def main(argv=None):
     index = write_index([IndexTune(t.tune_id, t.title, name, rate, CHANNELS, t.stream.total_samples,
                                    len(t.stream.audio), t.stream.delay, MP3_SAMPLES_PER_FRAME, t.markers_ms,
                                    seconds_table(t.stream), icons[t.icon],
-                                   t.colour if t.colour is not None else default_colour(t.title), t.partner_id)
+                                   t.colour if t.colour is not None else default_colour(t.title), t.partner_id,
+                                   t.artist)
                       for name, t in files])
     read_index(index)  # self-check
     total_min = sum(t.stream.total_samples for t in tunes) / rate / 60
@@ -1019,7 +1245,7 @@ def main(argv=None):
             return 2
 
     # 4. image
-    stage = BUILD / 'image'
+    stage = build / 'image'
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
@@ -1027,12 +1253,12 @@ def main(argv=None):
         (stage / name).write_bytes(t.stream.audio)
     (stage / 'INDEX.BIN').write_bytes(index)
     if to_card:
-        image = BUILD / 'card.img'
+        image = build / 'card.img'
         image.write_bytes(fat16_image([(name, t.stream.audio) for name, t in files] + [('INDEX.BIN', index)],
                                       clusters, spc, volume_id=zlib.crc32(index)))
         part = image.stat().st_size
     else:
-        image = BUILD / 'tunes.img'
+        image = build / 'tunes.img'
         run([sys.executable, str(Path(os.environ['IDF_PATH']) / 'components' / 'fatfs' / 'fatfsgen.py'), str(stage),
              '--output_file', str(image), '--partition_size', str(part), '--sector_size', str(SECTOR)])
         if image.stat().st_size != part:
@@ -1059,13 +1285,14 @@ def main(argv=None):
                             'run ./sync-tunes --built-in again')
 
     # 6. report
-    print(f'\nsync-tunes: {len(tunes)} tunes for {where} ({total_min:.1f} min, MP3 {kbps} kbps mono '
+    print(f'\nsync-tunes: {len(tunes)} tunes' + (f' from library "{args.library}"' if args.library else '')
+          + f' for {where} ({total_min:.1f} min, MP3 {kbps} kbps mono '
           f'{rate / 1000:g} kHz)')
     for name, t in files:
         marks = ', '.join(format_time_ms(m) for m in t.markers_ms) or '-'
         colour = t.colour if t.colour is not None else default_colour(t.title)
         print(f'  {name}  {t.tune_id:08x}  {format_time_ms(t.stream.total_samples * 1000 // rate):>7}  '
-              f'starts: {marks:<22} {t.icon:<9} #{colour:06X}  {t.title}')
+              f'starts: {marks:<22} {t.icon:<9} #{colour:06X}  {t.title}' + (f'  ({t.artist})' if t.artist else ''))
     if to_card:
         if card:
             print(f'space: {mb(part)} used of the {mb(card)} card, {mb(card - part)} left '
@@ -1083,7 +1310,7 @@ def main(argv=None):
     if orphans:
         print(f'\nmarkers: no recording for: {", ".join(orphans)}')
     if pairs:
-        print(f'\nsets: {len(pairs) - len(waiting)} of {len(pairs)} pairs ready (markers/{SETS_FILE})')
+        print(f'\nsets: {len(pairs) - len(waiting)} of {len(pairs)} pairs ready ({rel_markers}/{SETS_FILE})')
         for _, a, b in pairs:
             ta, tb = by_key.get(tune_key(a)), by_key.get(tune_key(b))
             if ta and tb:

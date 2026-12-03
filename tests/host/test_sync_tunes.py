@@ -1,5 +1,6 @@
 """Host tests for tools/sync_tunes.py (stdlib only; run by ./test). No ffmpeg, IDF or board needed."""
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import mark  # noqa: E402
 
 FIXTURE = HERE / 'fixtures' / 'index_v2.bin'
 FIXTURE_V3 = HERE / 'fixtures' / 'index_v3.bin'
+FIXTURE_V4 = HERE / 'fixtures' / 'index_v4.bin'
 
 
 class Titles(unittest.TestCase):
@@ -56,6 +58,12 @@ class Titles(unittest.TestCase):
             tunes, ignored = st.scan(Path(d))
             self.assertEqual([t.title for t in tunes], ['A tune', 'b tune'])
             self.assertEqual(ignored, ['notes.txt'])
+
+    def test_scan_takes_mp3_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in ('The Hut Set.mp3', 'Clare Jig.m4a'):
+                (Path(d) / n).write_bytes(b'')
+            self.assertEqual([t.title for t in st.scan(Path(d))[0]], ['Clare Jig', 'The Hut Set'])
 
 
 class Markers(unittest.TestCase):
@@ -123,9 +131,23 @@ class Theme(unittest.TestCase):
         self.assertEqual((tf.starts, tf.icon, tf.colour), ([6800, 101000], 'leaf', 0x2EC4B6))
         self.assertEqual(st.parse_tune_file('color: 102030\n', 200000, 'f').colour, 0x102030)
 
+    def test_artist_line(self):
+        tf = st.parse_tune_file('artist:  Phil Cunningham / Aly Bain  # tag had slashes\n', 200000, 'f')
+        self.assertEqual(tf.artist, 'Phil Cunningham, Aly Bain')
+        self.assertEqual(st.parse_tune_file('artist:\n', 200000, 'f').artist, '')   # hides the tag's artist
+        self.assertIsNone(st.parse_tune_file('0:01\n', 200000, 'f').artist)       # use the tag's artist
+
+    def test_clean_artist(self):
+        self.assertEqual(st.clean_artist('Phil Cunningham / Aly Bain / Jerry Douglas'),
+                         'Phil Cunningham, Aly Bain, Jerry Douglas')
+        self.assertEqual(st.clean_artist(unicodedata.normalize('NFD', ' Máirtín  O\'Connor ')), 'Máirtín O\'Connor')
+        self.assertEqual(st.clean_artist(''), '')
+        self.assertEqual(st.fit_bytes('aá', 2), 'a')   # never cuts a character in half
+
     def test_bad_theme_lines_name_the_line(self):
         bad = {'icon: spaceship\n': 'f:1', '0:01\nicon: leaf\nicon: music\n': 'f:3', 'colour: red\n': 'f:1',
-               'colour: #123\n': 'f:1', 'tempo: 120\n': 'f:1'}
+               'colour: #123\n': 'f:1', 'tempo: 120\n': 'f:1', 'artist: a\nartist: b\n': 'f:2',
+               f'artist: {"x" * 65}\n': 'f:1'}
         for text, where in bad.items():
             with self.assertRaises(st.SyncError) as cm:
                 st.parse_tune_file(text, 200000, 'f', self.ICONS)
@@ -278,7 +300,7 @@ class Mp3At44k(unittest.TestCase):
 
 class Index(unittest.TestCase):
     def test_round_trip(self):
-        for version in (2, 3):
+        for version in (2, 3, 4):
             tunes = st.fixture_tunes(version)
             self.assertEqual(st.read_index(st.write_index(tunes, version)), tunes)
 
@@ -286,8 +308,18 @@ class Index(unittest.TestCase):
         # If the format changes on purpose, regenerate both and update the C tests too:
         #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v2.bin
         #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v3.bin
+        #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v4.bin
         self.assertEqual(st.write_index(st.fixture_tunes(2), 2), FIXTURE.read_bytes())
-        self.assertEqual(st.write_index(st.fixture_tunes()), FIXTURE_V3.read_bytes())
+        self.assertEqual(st.write_index(st.fixture_tunes(3), 3), FIXTURE_V3.read_bytes())
+        self.assertEqual(st.write_index(st.fixture_tunes()), FIXTURE_V4.read_bytes())
+
+    def test_v4_carries_the_artist(self):
+        clare, nora = st.read_index(FIXTURE_V4.read_bytes())
+        self.assertEqual((clare.artist, nora.artist), ('Máirtín O\'Connor', ''))
+        self.assertEqual(clare.partner_id, nora.tune_id)   # the fields before it still line up
+        self.assertEqual(clare.markers_ms, [500, 2000])    # and the ones after it
+        with self.assertRaises(st.SyncError):
+            st.write_index(st.fixture_tunes(4), 3)         # v3 has nowhere to put an artist
 
     def test_v3_carries_the_partner(self):
         clare, nora = st.read_index(FIXTURE_V3.read_bytes())
@@ -339,6 +371,83 @@ class Sets(unittest.TestCase):
     def test_repo_sets_file_parses(self):
         path = HERE.parent.parent / 'markers' / 'sets.txt'
         self.assertGreaterEqual(len(st.parse_sets(path.read_text(encoding='utf-8'), 'markers/sets.txt')), 8)
+
+
+class Libraries(unittest.TestCase):
+    def test_parse(self):
+        lib = st.parse_library('# dad\nspeeds: 75 100   # slow, full\nstretch: atempo\n', 'l')
+        self.assertEqual((lib.speeds, lib.stretch), ([75, 100], 'atempo'))
+        self.assertEqual(st.parse_library('speeds: 60%, 80%, 100%\n', 'l'), st.Library([60, 80, 100], 'rubberband'))
+
+    def test_errors_name_the_line(self):
+        bad = {'speeds: 100 75\n': 'l:1', 'speeds: 75\n': 'l:1', 'speeds: 20 100\n': 'l:1', 'speeds: 75 101\n': 'l:1',
+               'speeds: slow fast\n': 'l:1', 'speeds: 75 100\nstretch: magic\n': 'l:2', 'tempo: 90\n': 'l:1',
+               'speeds: 75 100\nspeeds: 50 100\n': 'l:2', 'just words\n': 'l:1', '# nothing\n': 'speeds'}
+        for text, where in bad.items():
+            with self.assertRaises(st.SyncError, msg=text) as cm:
+                st.parse_library(text, 'l')
+            self.assertIn(where, str(cm.exception))
+
+    def test_starts_follow_each_speed_and_the_gap(self):
+        # 3 s at 50 % = 6 s, then 2 s of silence, then the 3 s original
+        self.assertEqual(st.speed_starts([6 * 44100, 3 * 44100], 44100), ([0, 8000], 11 * 44100))
+        # a start never falls in the gap before it (rounded up to the next whole ms)
+        starts, _ = st.speed_starts([100, 100], 44100, gap_ms=0)
+        self.assertEqual(starts, [0, 3])   # sample 100 is 2.27 ms in: 3 ms is inside the second speed
+
+    def test_library_dirs(self):
+        self.assertEqual(st.library_dirs(None), (st.RECORDINGS, st.MARKERS))
+        for bad in ('../x', 'not-synced', 'a b', ''):
+            with self.assertRaises(st.SyncError):
+                st.library_dirs(bad)
+
+    def test_library_file_is_not_a_marker_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'library.txt').write_text('speeds: 75 100\n')
+            (Path(d) / 'The Hut Set.txt').write_text('icon: leaf\n')
+            self.assertEqual(list(st.find_marker_files(Path(d))), ['the hut set'])
+
+    def test_repo_libraries_parse(self):
+        for f in st.MARKERS.glob('*/library.txt'):
+            st.parse_library(f.read_text(encoding='utf-8'), str(f))
+
+    def test_wav_frames(self):
+        with tempfile.TemporaryDirectory() as d:
+            import wave
+            path = Path(d) / 'x.wav'
+            with wave.open(str(path), 'wb') as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(8000)
+                w.writeframes(b'\0\0' * 1234)
+            self.assertEqual(st.wav_frames(path), 1234)
+
+
+@unittest.skipUnless(shutil.which('ffmpeg'), 'needs ffmpeg')
+class SpeedsRender(unittest.TestCase):
+    """End to end with a 3 s tone: the tune is slow + gap + original and the starts say where each begins."""
+
+    def render(self, stretch):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / 'tone.m4a'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'sine=f=440:d=3:r=44100',
+                            '-c:a', 'aac', str(src)], check=True)
+            audio, starts, total = st.encode_speeds(src, st.Library([50, 100], stretch), Path(d) / 'cache', 96,
+                                                    44100)
+            stream = st.parse_mp3(audio)
+            again = st.encode_speeds(src, st.Library([50, 100], stretch), Path(d) / 'cache', 96, 44100)
+        self.assertEqual(again[1:], (starts, total))   # from the cache
+        self.assertEqual(starts[0], 0)
+        self.assertAlmostEqual(starts[1], 8000, delta=60)               # 6 s slow + 2 s gap
+        self.assertAlmostEqual(total / 44100, 11.0, delta=0.06)
+        self.assertLess(abs(stream.total_samples - total), 0.05 * 44100)
+
+    def test_atempo(self):
+        self.render('atempo')
+
+    @unittest.skipUnless(shutil.which('rubberband'), 'needs rubberband')
+    def test_rubberband(self):
+        self.render('rubberband')
 
 
 class Space(unittest.TestCase):

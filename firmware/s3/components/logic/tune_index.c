@@ -5,6 +5,7 @@
 #define HEADER_LEN    16
 #define RECORD_LEN_V2 36
 #define RECORD_LEN_V3 40   // + u32 partner_id
+#define RECORD_LEN_V4 44   // + u8 artist_len, 3 zero bytes
 #define CODEC_MP3     1
 
 static uint32_t rd16(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
@@ -41,7 +42,9 @@ const char *tune_index_err_str(tune_index_err_t e)
 static bool parse_record(uint16_t version, const uint8_t *data, size_t pos, size_t end, tune_info_t *t,
                          size_t *next)
 {
-    const uint32_t RECORD_LEN = version >= 3 ? RECORD_LEN_V3 : RECORD_LEN_V2;   // fixed part of the record
+    const uint32_t RECORD_LEN = version >= 4   ? RECORD_LEN_V4
+                                : version >= 3 ? RECORD_LEN_V3
+                                               : RECORD_LEN_V2;   // fixed part of the record
     if (pos > end || end - pos < RECORD_LEN) {
         return false;
     }
@@ -61,19 +64,21 @@ static bool parse_record(uint16_t version, const uint8_t *data, size_t pos, size
     t->icon = (uint16_t)rd16(r + 30);
     t->colour = rd32(r + 32);
     t->partner_id = version >= 3 ? rd32(r + 36) : 0;
+    uint32_t artist_len = version >= 4 ? r[40] : 0;
 
     if (rec_len < RECORD_LEN || rec_len > end - pos) {
         return false;
     }
-    uint64_t expect = (uint64_t)RECORD_LEN + name_len + title_len + 4u * t->marker_count + 8u * t->seconds_count;
+    uint64_t expect = (uint64_t)RECORD_LEN + name_len + title_len + artist_len + 4u * t->marker_count +
+                      8u * t->seconds_count;
     if (expect != rec_len) {
         return false;
     }
     if (t->tune_id == 0 || t->sample_rate < 8000 || t->sample_rate > 192000 || t->samples_per_frame == 0 ||
         t->channels < 1 || t->channels > 2 || t->total_samples == 0 || t->file_bytes == 0 ||
         t->marker_count > TUNE_INDEX_MAX_MARKERS || name_len < 1 || name_len > TUNE_INDEX_MAX_NAME ||
-        title_len < 1 || title_len > TUNE_INDEX_MAX_TITLE || t->icon < 0xE000 || t->icon > 0xF8FF ||
-        t->colour > 0xFFFFFFu || t->partner_id == t->tune_id) {
+        title_len < 1 || title_len > TUNE_INDEX_MAX_TITLE || artist_len > TUNE_INDEX_MAX_ARTIST ||
+        t->icon < 0xE000 || t->icon > 0xF8FF || t->colour > 0xFFFFFFu || t->partner_id == t->tune_id) {
         return false;
     }
     if (t->seconds_count != (t->total_samples + (uint64_t)t->sample_rate - 1) / t->sample_rate) {
@@ -95,6 +100,13 @@ static bool parse_record(uint16_t version, const uint8_t *data, size_t pos, size
     }
     memcpy(t->title, p, title_len);
     p += title_len;
+    for (uint32_t i = 0; i < artist_len; i++) {
+        if (p[i] == 0) {
+            return false;
+        }
+    }
+    memcpy(t->artist, p, artist_len);
+    p += artist_len;
 
     uint64_t duration_ms = (uint64_t)t->total_samples * 1000u / t->sample_rate;
     for (uint32_t i = 0; i < t->marker_count; i++) {

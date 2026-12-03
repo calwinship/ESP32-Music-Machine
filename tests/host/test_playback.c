@@ -37,6 +37,7 @@ static int g_checks, g_failures;
 
 #define FIXTURE "tests/host/fixtures/index_v2.bin"
 #define FIXTURE_V3 "tests/host/fixtures/index_v3.bin"   // same tunes, paired as a set
+#define FIXTURE_V4 "tests/host/fixtures/index_v4.bin"   // same set, the first tune with an artist
 
 static uint8_t *load(const char *path, size_t *len)
 {
@@ -154,9 +155,51 @@ static void test_v3_fixture_has_partners(void)
     CHECK(tune_index_open(&ix2, edit, n3) != TUNE_INDEX_OK);
     free(edit);
     edit = load(FIXTURE_V3, &n3);
-    edit[4] = 4;                        // a version this firmware doesn't know
+    edit[4] = 5;                        // a version this firmware doesn't know
     reseal(edit, n3);
     CHECK_EQ(tune_index_open(&ix2, edit, n3), TUNE_INDEX_ERR_HEADER);
+    free(edit);
+    free(buf);
+}
+
+// v4: an artist after the title. v2/v3 files (above) still open, with no artist.
+static void test_v4_fixture_has_artist(void)
+{
+    size_t len;
+    uint8_t *buf = load(FIXTURE_V4, &len);
+    tune_index_t ix;
+    CHECK_EQ(tune_index_open(&ix, buf, len), TUNE_INDEX_OK);
+    CHECK_EQ(ix.version, 4);
+    tune_info_t a, b;
+    CHECK(tune_index_get(&ix, 0, &a));
+    CHECK(tune_index_get(&ix, 1, &b));
+    CHECK_STR(a.title, "Clare Jig");
+    CHECK_STR(a.artist, "M\xc3\xa1irt\xc3\xadn O'Connor");
+    CHECK_STR(b.artist, "");
+    CHECK_EQ(a.partner_id, b.tune_id);   // the fields around the new one still line up
+    CHECK_EQ(a.markers_ms[1], 2000);
+    uint32_t off, frame;
+    tune_second(&a, 2, &off, &frame);
+    CHECK_EQ(off, 288);
+
+    uint8_t *v3 = load(FIXTURE_V3, &len);
+    tune_index_t ix3;
+    CHECK_EQ(tune_index_open(&ix3, v3, len), TUNE_INDEX_OK);
+    CHECK(tune_index_get(&ix3, 0, &a));
+    CHECK_STR(a.artist, "");
+    free(v3);
+
+    // Record 1 starts at 16; its artist_len is at +40, its artist after "T01.MP3" + "Clare Jig" (44 + 7 + 9).
+    size_t n4;
+    uint8_t *edit = load(FIXTURE_V4, &n4);
+    edit[16 + 44 + 7 + 9 + 2] = 0;       // a NUL inside the artist
+    reseal(edit, n4);
+    CHECK(tune_index_open(&ix3, edit, n4) != TUNE_INDEX_OK);
+    free(edit);
+    edit = load(FIXTURE_V4, &n4);
+    edit[16 + 40] = TUNE_INDEX_MAX_ARTIST + 1;   // longer than allowed (and no longer matching the record length)
+    reseal(edit, n4);
+    CHECK(tune_index_open(&ix3, edit, n4) != TUNE_INDEX_OK);
     free(edit);
     free(buf);
 }
@@ -445,10 +488,13 @@ int main(void)
     test_crc32_reference();
     test_fixture_from_python_writer();
     test_v3_fixture_has_partners();
+    test_v4_fixture_has_artist();
     test_every_truncation_is_rejected(FIXTURE);
     test_every_truncation_is_rejected(FIXTURE_V3);
+    test_every_truncation_is_rejected(FIXTURE_V4);
     test_every_bit_flip_is_rejected(FIXTURE);
     test_every_bit_flip_is_rejected(FIXTURE_V3);
+    test_every_bit_flip_is_rejected(FIXTURE_V4);
     test_consistent_but_wrong_records_are_rejected();
     test_seek_plan_maths();
     test_gate_drops_preroll_and_skips_into_target();
