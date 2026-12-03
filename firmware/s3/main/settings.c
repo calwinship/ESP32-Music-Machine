@@ -11,6 +11,7 @@ static const char *TAG = "settings";
 #define KEY_VOLUME  "volume"
 #define KEY_TUNE    "tune_id"
 #define KEY_POS     "pos_ms"
+#define KEY_SET     "set"        // 1 = the tune was playing as its set of two (pos_ms is then the set time)
 #define KEY_GUIDE   "guide_seen"
 
 void settings_init(void)
@@ -38,23 +39,27 @@ int32_t settings_volume(void)
     return v;
 }
 
-bool settings_resume(uint32_t *tune_id, uint32_t *position_ms)
+bool settings_resume(uint32_t *tune_id, uint32_t *position_ms, bool *set)
 {
     nvs_handle_t h;
     bool ok = false;
+    uint8_t s = 0;   // missing (saved before sets existed) = single
     if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
         ok = nvs_get_u32(h, KEY_TUNE, tune_id) == ESP_OK && nvs_get_u32(h, KEY_POS, position_ms) == ESP_OK;
+        nvs_get_u8(h, KEY_SET, &s);
         nvs_close(h);
     }
+    *set = s != 0;
     return ok;
 }
 
-static void save(const char *what, esp_err_t (*write)(nvs_handle_t, uint32_t, uint32_t), uint32_t a, uint32_t b)
+static void save(const char *what, esp_err_t (*write)(nvs_handle_t, uint32_t, uint32_t, uint32_t), uint32_t a,
+                 uint32_t b, uint32_t c)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
     if (err == ESP_OK) {
-        err = write(h, a, b);
+        err = write(h, a, b, c);
         if (err == ESP_OK) {
             err = nvs_commit(h);
         }
@@ -65,28 +70,31 @@ static void save(const char *what, esp_err_t (*write)(nvs_handle_t, uint32_t, ui
     }
 }
 
-static esp_err_t write_volume(nvs_handle_t h, uint32_t v, uint32_t unused)
+static esp_err_t write_volume(nvs_handle_t h, uint32_t v, uint32_t unused_b, uint32_t unused_c)
 {
-    (void)unused;
+    (void)unused_b;
+    (void)unused_c;
     return nvs_set_i32(h, KEY_VOLUME, (int32_t)v);
 }
 
-static esp_err_t write_resume(nvs_handle_t h, uint32_t id, uint32_t ms)
+static esp_err_t write_resume(nvs_handle_t h, uint32_t id, uint32_t ms, uint32_t set)
 {
     esp_err_t err = nvs_set_u32(h, KEY_TUNE, id);
-    return err == ESP_OK ? nvs_set_u32(h, KEY_POS, ms) : err;
+    err = err == ESP_OK ? nvs_set_u32(h, KEY_POS, ms) : err;
+    return err == ESP_OK ? nvs_set_u8(h, KEY_SET, set ? 1 : 0) : err;   // committed together (one nvs_commit)
 }
 
 void settings_save_volume(int32_t volume)
 {
-    save("volume", write_volume, (uint32_t)volume, 0);
+    save("volume", write_volume, (uint32_t)volume, 0, 0);
     ESP_LOGI(TAG, "volume %d saved", (int)volume);
 }
 
-void settings_save_resume(uint32_t tune_id, uint32_t position_ms)
+void settings_save_resume(uint32_t tune_id, uint32_t position_ms, bool set)
 {
-    save("resume", write_resume, tune_id, position_ms);
-    ESP_LOGI(TAG, "resume point saved: tune %08x at %u ms", (unsigned)tune_id, (unsigned)position_ms);
+    save("resume", write_resume, tune_id, position_ms, set);
+    ESP_LOGI(TAG, "resume point saved: tune %08x%s at %u ms", (unsigned)tune_id, set ? " (set)" : "",
+             (unsigned)position_ms);
 }
 
 bool settings_guide_seen(void)
@@ -102,15 +110,16 @@ bool settings_guide_seen(void)
     return v != 0;
 }
 
-static esp_err_t write_guide(nvs_handle_t h, uint32_t unused_a, uint32_t unused_b)
+static esp_err_t write_guide(nvs_handle_t h, uint32_t unused_a, uint32_t unused_b, uint32_t unused_c)
 {
     (void)unused_a;
     (void)unused_b;
+    (void)unused_c;
     return nvs_set_u8(h, KEY_GUIDE, 1);
 }
 
 void settings_save_guide_seen(void)
 {
-    save("guide", write_guide, 0, 0);
+    save("guide", write_guide, 0, 0, 0);
     ESP_LOGI(TAG, "guide marked as seen");
 }

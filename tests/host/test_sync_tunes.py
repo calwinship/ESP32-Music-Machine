@@ -15,6 +15,7 @@ import board_link as bl  # noqa: E402
 import mark  # noqa: E402
 
 FIXTURE = HERE / 'fixtures' / 'index_v2.bin'
+FIXTURE_V3 = HERE / 'fixtures' / 'index_v3.bin'
 
 
 class Titles(unittest.TestCase):
@@ -273,13 +274,22 @@ class Mp3At44k(unittest.TestCase):
 
 class Index(unittest.TestCase):
     def test_round_trip(self):
-        tunes = st.fixture_tunes()
-        self.assertEqual(st.read_index(st.write_index(tunes)), tunes)
+        for version in (2, 3):
+            tunes = st.fixture_tunes(version)
+            self.assertEqual(st.read_index(st.write_index(tunes, version)), tunes)
 
-    def test_golden_fixture_is_unchanged(self):
-        # The C parser in components/logic reads the same file. Regenerate only on a deliberate format change:
+    def test_golden_fixtures_are_unchanged(self):
+        # If the format changes on purpose, regenerate both and update the C tests too:
         #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v2.bin
-        self.assertEqual(st.write_index(st.fixture_tunes()), FIXTURE.read_bytes())
+        #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v3.bin
+        self.assertEqual(st.write_index(st.fixture_tunes(2), 2), FIXTURE.read_bytes())
+        self.assertEqual(st.write_index(st.fixture_tunes()), FIXTURE_V3.read_bytes())
+
+    def test_v3_carries_the_partner(self):
+        clare, nora = st.read_index(FIXTURE_V3.read_bytes())
+        self.assertEqual(clare.partner_id, nora.tune_id)
+        self.assertEqual(nora.partner_id, clare.tune_id)
+        self.assertTrue(all(t.partner_id == 0 for t in st.read_index(FIXTURE.read_bytes())))
 
     def test_corruption_is_detected(self):
         data = bytearray(st.write_index(st.fixture_tunes()))
@@ -288,6 +298,43 @@ class Index(unittest.TestCase):
             st.read_index(bytes(data))
         with self.assertRaises(st.SyncError):
             st.read_index(bytes(data[:10]))
+
+
+class Sets(unittest.TestCase):
+    def test_parse(self):
+        text = '# sets\nClare Jig + Nóra Chríonna\n\n  Donald Blue  +  The Blacksmith  # reels\n'
+        self.assertEqual(st.parse_sets(text, 'sets.txt'),
+                         [(2, 'Clare Jig', 'Nóra Chríonna'), (4, 'Donald Blue', 'The Blacksmith')])
+
+    def test_errors_name_the_line(self):
+        for text, line in (('Clare Jig\n', 1), ('A + \n', 1), ('A + B + C\n', 1), ('\nA + a\n', 2),
+                           ('A + B\nC + b\n', 2)):
+            with self.assertRaisesRegex(st.SyncError, f'sets.txt:{line}:'):
+                st.parse_sets(text, 'sets.txt')
+
+    def test_resolve_pairs_both_ways_and_lists_waiting(self):
+        pairs = st.parse_sets('clare jig + Nóra Chríonna\nThe Rolling Wave + The Kesh Jig\n', 'sets.txt')
+        partner, waiting = st.resolve_sets(pairs, ['Clare Jig', 'Nóra Chríonna', 'The Rolling Wave'])
+        self.assertEqual(partner, {st.tune_key('Clare Jig'): st.tune_key('Nóra Chríonna'),
+                                   st.tune_key('Nóra Chríonna'): st.tune_key('Clare Jig')})
+        self.assertEqual(waiting, [('The Rolling Wave', 'The Kesh Jig')])
+
+    def test_plays_first_with_first_last_with_last(self):
+        self.assertEqual(st.set_plays(3, 3), ([0, 1, 2], [0, 1, 2]))
+        self.assertEqual(st.set_plays(3, 2), ([0, 2], [0, 1]))
+        self.assertEqual(st.set_plays(2, 3), ([0, 1], [0, 2]))
+        self.assertEqual(st.set_plays(4, 3), ([0, 1, 3], [0, 1, 2]))
+        self.assertEqual(st.set_plays(1, 3), ([0], [0]))
+
+    def test_sets_file_is_not_a_marker_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'sets.txt').write_text('A + B\n')
+            (Path(d) / 'Clare Jig.txt').write_text('')
+            self.assertEqual(list(st.find_marker_files(Path(d))), [st.tune_key('Clare Jig')])
+
+    def test_repo_sets_file_parses(self):
+        path = HERE.parent.parent / 'markers' / 'sets.txt'
+        self.assertGreaterEqual(len(st.parse_sets(path.read_text(encoding='utf-8'), 'markers/sets.txt')), 8)
 
 
 class Space(unittest.TestCase):

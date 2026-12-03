@@ -264,22 +264,25 @@ static void test_taps(void)
 static void test_resume_saving(void)
 {
     resume_saver_t r = {0};
-    CHECK(resume_should_save(&r, 0, 7, 1000, true));              // nothing saved yet
-    CHECK(!resume_should_save(&r, 1000, 7, 2000, true));
-    CHECK(!resume_should_save(&r, 29999, 7, 31000, true));
-    CHECK(resume_should_save(&r, 30000, 7, 31000, true));         // every 30 s while playing
+    CHECK(resume_should_save(&r, 0, 7, 1000, false, true));              // nothing saved yet
+    CHECK(!resume_should_save(&r, 1000, 7, 2000, false, true));
+    CHECK(!resume_should_save(&r, 29999, 7, 31000, false, true));
+    CHECK(resume_should_save(&r, 30000, 7, 31000, false, true));         // every 30 s while playing
     CHECK_EQ(r.position_ms, 31000);
-    CHECK(resume_should_save(&r, 31000, 8, 6800, true));          // tune change: at once
-    CHECK(!resume_should_save(&r, 32000, 8, 8000, false));        // paused: wait until it settles
-    CHECK(!resume_should_save(&r, 33999, 8, 8000, false));
-    CHECK(resume_should_save(&r, 34000, 8, 8000, false));
-    CHECK(!resume_should_save(&r, 40000, 8, 8000, false));        // nothing new
-    CHECK(!resume_should_save(&r, 41000, 8, 4000, false));        // seek while paused
-    CHECK(resume_should_save(&r, 43000, 8, 4000, false));
+    CHECK(resume_should_save(&r, 31000, 8, 6800, false, true));          // tune change: at once
+    CHECK(!resume_should_save(&r, 32000, 8, 8000, false, false));        // paused: wait until it settles
+    CHECK(!resume_should_save(&r, 33999, 8, 8000, false, false));
+    CHECK(resume_should_save(&r, 34000, 8, 8000, false, false));
+    CHECK(!resume_should_save(&r, 40000, 8, 8000, false, false));        // nothing new
+    CHECK(!resume_should_save(&r, 41000, 8, 4000, false, false));        // seek while paused
+    CHECK(resume_should_save(&r, 43000, 8, 4000, false, false));
 
-    resume_saver_init(&r, 50000, 9, 12000);                       // from NVS at boot: no rewrite
-    CHECK(!resume_should_save(&r, 50000, 9, 12000, false));
-    CHECK(!resume_should_save(&r, 60000, 9, 12000, false));
+    resume_saver_init(&r, 50000, 9, 12000, false);                       // from NVS at boot: no rewrite
+    CHECK(!resume_should_save(&r, 50000, 9, 12000, false, false));
+    CHECK(!resume_should_save(&r, 60000, 9, 12000, false, false));
+    CHECK(resume_should_save(&r, 61000, 9, 12000, true, false));   // same tune, now its set: save at once
+    CHECK(!resume_should_save(&r, 62000, 9, 12000, true, false));
+    CHECK(resume_should_save(&r, 63000, 9, 12000, false, false));  // and back to the single tune
 }
 
 static void test_shuffle(void)

@@ -2,9 +2,10 @@
 
 #include <string.h>
 
-#define HEADER_LEN 16
-#define RECORD_LEN 36
-#define CODEC_MP3  1
+#define HEADER_LEN    16
+#define RECORD_LEN_V2 36
+#define RECORD_LEN_V3 40   // + u32 partner_id
+#define CODEC_MP3     1
 
 static uint32_t rd16(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
 static uint32_t rd32(const uint8_t *p)
@@ -37,8 +38,10 @@ const char *tune_index_err_str(tune_index_err_t e)
 }
 
 // Parse and fully validate the record at data[pos], which must end by `end`. On success fills *t and *next.
-static bool parse_record(const uint8_t *data, size_t pos, size_t end, tune_info_t *t, size_t *next)
+static bool parse_record(uint16_t version, const uint8_t *data, size_t pos, size_t end, tune_info_t *t,
+                         size_t *next)
 {
+    const uint32_t RECORD_LEN = version >= 3 ? RECORD_LEN_V3 : RECORD_LEN_V2;   // fixed part of the record
     if (pos > end || end - pos < RECORD_LEN) {
         return false;
     }
@@ -57,6 +60,7 @@ static bool parse_record(const uint8_t *data, size_t pos, size_t end, tune_info_
     uint32_t name_len = r[28], title_len = r[29];
     t->icon = (uint16_t)rd16(r + 30);
     t->colour = rd32(r + 32);
+    t->partner_id = version >= 3 ? rd32(r + 36) : 0;
 
     if (rec_len < RECORD_LEN || rec_len > end - pos) {
         return false;
@@ -69,7 +73,7 @@ static bool parse_record(const uint8_t *data, size_t pos, size_t end, tune_info_
         t->channels < 1 || t->channels > 2 || t->total_samples == 0 || t->file_bytes == 0 ||
         t->marker_count > TUNE_INDEX_MAX_MARKERS || name_len < 1 || name_len > TUNE_INDEX_MAX_NAME ||
         title_len < 1 || title_len > TUNE_INDEX_MAX_TITLE || t->icon < 0xE000 || t->icon > 0xF8FF ||
-        t->colour > 0xFFFFFFu) {
+        t->colour > 0xFFFFFFu || t->partner_id == t->tune_id) {
         return false;
     }
     if (t->seconds_count != (t->total_samples + (uint64_t)t->sample_rate - 1) / t->sample_rate) {
@@ -126,7 +130,8 @@ tune_index_err_t tune_index_open(tune_index_t *ix, const uint8_t *data, size_t l
     if (tune_crc32(data, len - 4) != rd32(data + len - 4)) {
         return TUNE_INDEX_ERR_CRC;
     }
-    if (memcmp(data, "TIDX", 4) != 0 || rd16(data + 4) != TUNE_INDEX_VERSION || data[8] != CODEC_MP3) {
+    uint16_t version = (uint16_t)rd16(data + 4);
+    if (memcmp(data, "TIDX", 4) != 0 || version < 2 || version > TUNE_INDEX_VERSION || data[8] != CODEC_MP3) {
         return TUNE_INDEX_ERR_HEADER;
     }
     if (rd32(data + 12) != len) {
@@ -136,7 +141,7 @@ tune_index_err_t tune_index_open(tune_index_t *ix, const uint8_t *data, size_t l
     size_t pos = HEADER_LEN, end = len - 4;
     for (uint16_t i = 0; i < count; i++) {
         tune_info_t t;
-        if (!parse_record(data, pos, end, &t, &pos)) {
+        if (!parse_record(version, data, pos, end, &t, &pos)) {
             return TUNE_INDEX_ERR_RECORD;
         }
     }
@@ -146,6 +151,7 @@ tune_index_err_t tune_index_open(tune_index_t *ix, const uint8_t *data, size_t l
     ix->data = data;
     ix->len = len;
     ix->count = count;
+    ix->version = version;
     return TUNE_INDEX_OK;
 }
 
@@ -156,11 +162,23 @@ bool tune_index_get(const tune_index_t *ix, uint16_t i, tune_info_t *out)
     }
     size_t pos = HEADER_LEN, end = ix->len - 4;
     for (uint16_t k = 0; k <= i; k++) {
-        if (!parse_record(ix->data, pos, end, out, &pos)) {
+        if (!parse_record(ix->version, ix->data, pos, end, out, &pos)) {
             return false;  // cannot happen after a successful tune_index_open
         }
     }
     return true;
+}
+
+bool tune_index_find(const tune_index_t *ix, uint32_t tune_id, uint16_t *i)
+{
+    tune_info_t t;
+    for (uint16_t k = 0; tune_id && k < ix->count; k++) {
+        if (tune_index_get(ix, k, &t) && t.tune_id == tune_id) {
+            *i = k;
+            return true;
+        }
+    }
+    return false;
 }
 
 void tune_second(const tune_info_t *t, uint32_t s, uint32_t *byte_offset, uint32_t *start_frame)

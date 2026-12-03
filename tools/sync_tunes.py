@@ -6,7 +6,8 @@ Run through ./sync-tunes (IDF Python env). Steps:
   1. recordings/*.m4a -> title (file name, trimmed, NFC) and a stable tune ID (FNV-1a of the normalised title).
   2. ffmpeg -> MP3 CBR mono (cached in build-tunes/cache). Our own parser walks the frames, drops the Info/LAME frame
      and records, for every second, where decoding must start so that seeking to any sample in it is exact.
-  3. markers/<title>.txt (git-tracked) gives the start time of each play. Missing file -> sync-tunes guesses every
+  3. markers/<title>.txt (git-tracked) gives the start time of each play; markers/sets.txt pairs tunes into sets of
+     two (written into INDEX.BIN as each tune's partner). Missing file -> sync-tunes guesses every
      play's start (play 1 by loudness, later plays by tempo) and writes the file; it never changes an existing file.
      ./mark "<title>" (tools/mark.py) checks or re-taps the starts by ear.
   4. Size check: SD card -> a FAT16 volume just big enough for the files (checked against the card the board reports);
@@ -40,6 +41,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RECORDINGS = ROOT / 'recordings'
 MARKERS = ROOT / 'markers'
+SETS_FILE = 'sets.txt'     # in markers/: pairs of tunes, not a marker file
 BUILD = ROOT / 'build-tunes'
 PARTITIONS_CSV = ROOT / 'firmware' / 's3' / 'partitions.csv'
 PARTITION_NAME = 'tunes'
@@ -67,10 +69,11 @@ ROOT_ENTRIES = 512          # fatfsgen default
 FAT12_MAX_CLUSTERS = 4085   # FatFs: <= this many clusters is FAT12
 
 INDEX_MAGIC = b'TIDX'
-INDEX_VERSION = 2
+INDEX_VERSION = 3                                   # v3 added the partner (sets of two)
 CODEC_MP3 = 1
 INDEX_HEADER = struct.Struct('<4sHHB3xI')            # magic, version, tune count, codec, total length (incl. CRC)
-INDEX_RECORD = struct.Struct('<IIIIIHHHBBBBHI')     # see write_index()
+INDEX_RECORD = {2: struct.Struct('<IIIIIHHHBBBBHI'),  # see write_index()
+                3: struct.Struct('<IIIIIHHHBBBBHII')}
 INDEX_SECOND = struct.Struct('<II')                 # byte offset, frame number where decoding starts
 
 
@@ -219,11 +222,58 @@ def find_marker_files(markers_dir):
     if not markers_dir.is_dir():
         return found
     for p in sorted(markers_dir.glob('*.txt')):
+        if p.name == SETS_FILE:
+            continue
         key = tune_key(p.stem)
         if key in found:
             raise SyncError(f'two marker files for the same tune: {found[key].name} and {p.name}')
         found[key] = p
     return found
+
+
+def parse_sets(text, where):
+    """markers/sets.txt: one pair per line, `Title A + Title B` (titles as the recordings are named; case and spaces
+    don't matter). '#' starts a comment. Returns [(lineno, title_a, title_b)]. A tune may be in one pair only."""
+    pairs, seen = [], {}
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split(' + ')
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise SyncError(f'{where}:{lineno}: write a pair as "Title A + Title B"')
+        a, b = parts[0].strip(), parts[1].strip()
+        if tune_key(a) == tune_key(b):
+            raise SyncError(f'{where}:{lineno}: "{a}" is paired with itself')
+        for t in (a, b):
+            if tune_key(t) in seen:
+                raise SyncError(f'{where}:{lineno}: "{t}" is already in a pair on line {seen[tune_key(t)]}')
+            seen[tune_key(t)] = lineno
+        pairs.append((lineno, a, b))
+    return pairs
+
+
+def resolve_sets(pairs, titles):
+    """titles: the recordings' titles. Returns ({key: partner key} both ways, [pairs still waiting for a
+    recording])."""
+    have = {tune_key(t) for t in titles}
+    partner, waiting = {}, []
+    for _, a, b in pairs:
+        ka, kb = tune_key(a), tune_key(b)
+        if ka in have and kb in have:
+            partner[ka], partner[kb] = kb, ka
+        else:
+            waiting.append((a, b))
+    return partner, waiting
+
+
+def set_plays(a_plays, b_plays):
+    """Which plays (0-based) of A and of B a set uses: as many as both have, first with first and last with last
+    (the longer tune's extra middle plays are left out); with one shared play, the first of each. Same rule as the
+    firmware (logic/program.h)."""
+    k = min(a_plays, b_plays)
+    pick = lambda n: [n - 1 if j == k - 1 and k > 1 else j for j in range(k)]  # noqa: E731
+    return pick(a_plays), pick(b_plays)
 
 
 def write_new_file(path, text):
@@ -557,14 +607,17 @@ class IndexTune:
     seconds: list            # [(byte offset, frame)] one per second
     icon: int = 0xF001       # FontAwesome codepoint (tools/icons.txt)
     colour: int = 0xF2A33A   # 0xRRGGBB
+    partner_id: int = 0      # tune ID of its partner in a set of two (0 = none; v3)
 
 
-def write_index(tunes):
+def write_index(tunes, version=INDEX_VERSION):
     """Little-endian. Header (16 B) | records | CRC32 (zlib) of everything before it.
     Record: u32 record_len, u32 tune_id, u32 sample_rate, u32 total_samples, u32 file_bytes, u16 delay,
     u16 samples_per_frame, u16 seconds_count, u8 channels, u8 marker_count, u8 file_name_len, u8 title_len,
-    u16 icon (FontAwesome codepoint), u32 colour (0x00RRGGBB), file name (ASCII), title (UTF-8),
-    u32 marker ms x marker_count, {u32 offset, u32 frame} x seconds. (v1 had u16 reserved and no colour.)"""
+    u16 icon (FontAwesome codepoint), u32 colour (0x00RRGGBB), [v3: u32 partner_id], file name (ASCII), title (UTF-8),
+    u32 marker ms x marker_count, {u32 offset, u32 frame} x seconds. (v1 had u16 reserved and no colour.)
+    version=2 only writes the old golden test fixture."""
+    record = INDEX_RECORD[version]
     body = b''
     for t in tunes:
         name, title = t.file_name.encode('ascii'), t.title.encode('utf-8')
@@ -573,12 +626,12 @@ def write_index(tunes):
             raise SyncError(f'{t.title}: title, file name or marker list too long for the index')
         tail = name + title + b''.join(struct.pack('<I', m) for m in t.markers_ms)
         tail += b''.join(INDEX_SECOND.pack(off, fr) for off, fr in t.seconds)
-        rec_len = INDEX_RECORD.size + len(tail)
-        body += INDEX_RECORD.pack(rec_len, t.tune_id, t.sample_rate, t.total_samples, t.file_bytes, t.delay,
-                                  t.samples_per_frame, len(t.seconds), t.channels, len(t.markers_ms), len(name),
-                                  len(title), t.icon, t.colour) + tail
+        rec_len = record.size + len(tail)
+        fields = [rec_len, t.tune_id, t.sample_rate, t.total_samples, t.file_bytes, t.delay, t.samples_per_frame,
+                  len(t.seconds), t.channels, len(t.markers_ms), len(name), len(title), t.icon, t.colour]
+        body += record.pack(*fields + ([t.partner_id] if version >= 3 else [])) + tail
     total = INDEX_HEADER.size + len(body) + 4
-    data = INDEX_HEADER.pack(INDEX_MAGIC, INDEX_VERSION, len(tunes), CODEC_MP3, total) + body
+    data = INDEX_HEADER.pack(INDEX_MAGIC, version, len(tunes), CODEC_MP3, total) + body
     return data + struct.pack('<I', zlib.crc32(data))
 
 
@@ -587,13 +640,14 @@ def read_index(data):
     if len(data) < INDEX_HEADER.size + 4 or zlib.crc32(data[:-4]) != struct.unpack('<I', data[-4:])[0]:
         raise SyncError('index: bad size or CRC')
     magic, version, count, codec, total = INDEX_HEADER.unpack_from(data)
-    if magic != INDEX_MAGIC or version != INDEX_VERSION or codec != CODEC_MP3 or total != len(data):
+    if magic != INDEX_MAGIC or version not in INDEX_RECORD or codec != CODEC_MP3 or total != len(data):
         raise SyncError('index: bad header')
+    record = INDEX_RECORD[version]
     pos, tunes = INDEX_HEADER.size, []
     for _ in range(count):
         (rec_len, tid, sr, total_samples, file_bytes, delay, spf, n_sec, ch, n_mark, name_len, title_len,
-         icon, colour) = INDEX_RECORD.unpack_from(data, pos)
-        p = pos + INDEX_RECORD.size
+         icon, colour, *partner) = record.unpack_from(data, pos)
+        p = pos + record.size
         name = data[p:p + name_len].decode('ascii'); p += name_len
         title = data[p:p + title_len].decode('utf-8'); p += title_len
         markers = list(struct.unpack_from(f'<{n_mark}I', data, p)); p += 4 * n_mark
@@ -601,20 +655,23 @@ def read_index(data):
         if p - pos != rec_len:
             raise SyncError('index: record length mismatch')
         tunes.append(IndexTune(tid, title, name, sr, ch, total_samples, file_bytes, delay, spf, markers, seconds,
-                               icon, colour))
+                               icon, colour, partner[0] if partner else 0))
         pos = p
     if pos != len(data) - 4:
         raise SyncError('index: trailing bytes')
     return tunes
 
 
-def fixture_tunes():
-    """Fixed data for tests/host/fixtures/index_v2.bin, which the C index parser (components/logic) also reads."""
+def fixture_tunes(version=INDEX_VERSION):
+    """Fixed data for tests/host/fixtures/index_v<version>.bin, which the C index parser (components/logic) also
+    reads. v3: the two tunes are a set."""
+    clare, nora = tune_id('Clare Jig'), tune_id('Nóra Chríonna')
     return [
-        IndexTune(tune_id('Clare Jig'), 'Clare Jig', 'T01.MP3', 32000, 1, 96000, 432 * 2, 1105, 1152,
-                  [500, 2000], [(0, 0), (144, 1), (288, 2)], icon=0xF06C, colour=0x2EC4B6),
-        IndexTune(tune_id('Nóra Chríonna'), 'Nóra Chríonna', 'T02.MP3', 32000, 1, 16000, 288, 1105, 1152,
-                  [], [(0, 0)], icon=0xF186, colour=0xB388FF),
+        IndexTune(clare, 'Clare Jig', 'T01.MP3', 32000, 1, 96000, 432 * 2, 1105, 1152,
+                  [500, 2000], [(0, 0), (144, 1), (288, 2)], icon=0xF06C, colour=0x2EC4B6,
+                  partner_id=nora if version >= 3 else 0),
+        IndexTune(nora, 'Nóra Chríonna', 'T02.MP3', 32000, 1, 16000, 288, 1105, 1152,
+                  [], [(0, 0)], icon=0xF186, colour=0xB388FF, partner_id=clare if version >= 3 else 0),
     ]
 
 
@@ -761,6 +818,7 @@ class Tune:
     icon: str = DEFAULT_ICON
     colour: int = None
     marker_file: Path = None
+    partner_id: int = 0
 
 
 def scan(recordings_dir):
@@ -861,8 +919,9 @@ def main(argv=None):
     ap.add_argument('--write-test-fixture', metavar='PATH', help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
-    if args.write_test_fixture:
-        Path(args.write_test_fixture).write_bytes(write_index(fixture_tunes()))
+    if args.write_test_fixture:   # index_v2.bin or index_v3.bin
+        version = 2 if 'v2' in Path(args.write_test_fixture).name else INDEX_VERSION
+        Path(args.write_test_fixture).write_bytes(write_index(fixture_tunes(version), version))
         return 0
 
     to_card = not args.built_in
@@ -913,12 +972,21 @@ def main(argv=None):
         new_markers.append(t)
     orphans = sorted(p.name for k, p in marker_files.items() if k not in keys)
 
+    # 2b. sets of two (markers/sets.txt)
+    sets_path = MARKERS / SETS_FILE
+    pairs = parse_sets(sets_path.read_text(encoding='utf-8'), f'markers/{SETS_FILE}') if sets_path.exists() else []
+    partner, waiting = resolve_sets(pairs, [t.title for t in tunes])
+    by_key = {tune_key(t.title): t for t in tunes}
+    for t in tunes:
+        if tune_key(t.title) in partner:
+            t.partner_id = by_key[partner[tune_key(t.title)]].tune_id
+
     # 3. index + size check
     files = [(f'T{i:02d}.MP3', t) for i, t in enumerate(tunes, 1)]
     index = write_index([IndexTune(t.tune_id, t.title, name, rate, CHANNELS, t.stream.total_samples,
                                    len(t.stream.audio), t.stream.delay, MP3_SAMPLES_PER_FRAME, t.markers_ms,
                                    seconds_table(t.stream), icons[t.icon],
-                                   t.colour if t.colour is not None else default_colour(t.tune_id))
+                                   t.colour if t.colour is not None else default_colour(t.tune_id), t.partner_id)
                       for name, t in files])
     read_index(index)  # self-check
     total_min = sum(t.stream.total_samples for t in tunes) / rate / 60
@@ -1003,6 +1071,24 @@ def main(argv=None):
             print(f'  {", ".join(format_time_ms(m) for m in t.markers_ms):<24} {t.title}')
     if orphans:
         print(f'\nmarkers: no recording for: {", ".join(orphans)}')
+    if pairs:
+        print(f'\nsets: {len(pairs) - len(waiting)} of {len(pairs)} pairs ready (markers/{SETS_FILE})')
+        for _, a, b in pairs:
+            ta, tb = by_key.get(tune_key(a)), by_key.get(tune_key(b))
+            if ta and tb:
+                na, nb = max(1, len(ta.markers_ms)), max(1, len(tb.markers_ms))
+                note = ''
+                if na != nb:
+                    pa, pb = set_plays(na, nb)
+                    note = (f'  (plays differ: {na} vs {nb}; the set uses plays '
+                            f'{", ".join(str(i + 1) for i in pa)} of {ta.title} and '
+                            f'{", ".join(str(i + 1) for i in pb)} of {tb.title})')
+                print(f'  {ta.title} + {tb.title}{note}')
+        if waiting:
+            print('sets: waiting for a recording (the name must match exactly; case and spaces don\'t matter):')
+            for a, b in waiting:
+                missing = [t for t in (a, b) if tune_key(t) not in by_key]
+                print(f'  {a} + {b}  (no recording: {", ".join(missing)})')
     return 0
 
 

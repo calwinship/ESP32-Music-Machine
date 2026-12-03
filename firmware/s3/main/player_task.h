@@ -7,31 +7,36 @@
 
 #include "logic/playback.h"
 
+// In a set of two (markers/sets.txt) the player plays the chosen tune's play 1, its partner's play 1, then both
+// play 2s and so on, as one longer "program" (logic/program.h). Times and speeds below are then the set's.
 typedef struct {
-    char title[TUNE_INDEX_MAX_TITLE + 1];   // UTF-8 (or an error message)
-    uint32_t tune_id;
-    uint16_t icon;                          // FontAwesome code point (tools/icons.txt)
-    uint32_t colour;                        // tune theme colour 0xRRGGBB
-    uint32_t elapsed_ms;                    // position in the recording
+    char title[TUNE_INDEX_MAX_TITLE + 1];   // UTF-8 (or an error message); in a set, the tune being heard
+    uint32_t tune_id;                       // the chosen tune (in a set: the one that plays first)
+    uint16_t icon;                          // FontAwesome code point (tools/icons.txt) of the tune being heard
+    uint32_t colour;                        // its theme colour 0xRRGGBB
+    uint32_t elapsed_ms;                    // position in the recording (in a set: in the set)
     uint32_t total_ms;
     player_state_t state;
-    uint16_t tune;                          // 0-based, in title order
+    uint16_t tune;                          // the chosen tune, 0-based, in title order
     uint16_t tune_count;
-    uint8_t speed;                          // current play (0-based) and how many the tune has
+    bool set;                               // playing the chosen tune as a set with its partner
+    uint16_t partner;                       // set: the partner's index
+    uint8_t speed;                          // current play (0-based) and how many the tune (or set) has
     uint8_t speed_count;
     uint16_t speed_permille;                // progress through the current play
     uint32_t speed_bounds_ms[TUNE_INDEX_MAX_MARKERS + 1];   // speed i: [i]..[i+1]; [0] = 0, [speed_count] = end
+    uint32_t handover_ms[TUNE_INDEX_MAX_MARKERS];           // set: where the partner takes over in speed i
 } player_status_t;
 
-// resume: start paused at this tune/position if the tune still exists; otherwise play the first tune from its
-// first marker.
-void player_task_start(bool resume, uint32_t resume_tune_id, uint32_t resume_ms);
+// resume: start paused at this tune/position (as its set if resume_set and it still has its partner) if the tune
+// still exists; otherwise play the first tune from its first marker.
+void player_task_start(bool resume, uint32_t resume_tune_id, uint32_t resume_ms, bool resume_set);
 // All safe from any task (e.g. LVGL callbacks). Commands are dropped if the queue is full.
 void player_task_tap(void);                     // play/pause; after the end: restart from the first marker
 void player_task_restart_speed(void);           // play the current speed from its start
 void player_task_play_speed(uint8_t index);     // play this speed (0 = slowest) from its start
 void player_task_seek(int32_t clicks);          // +/- SEEK_STEP_MS per click (logic/controls.h)
-void player_task_select_tune(uint16_t tune);    // play this tune from its first marker
+void player_task_select_tune(uint16_t tune, bool set);   // play this tune (set: then its partner) from the start
 void player_status_get(player_status_t *out);   // consistent snapshot
 // Tune list for the UI (valid once tune_count in the status is > 0; the index never changes after that).
 typedef struct {
@@ -40,5 +45,6 @@ typedef struct {
     uint16_t icon;                          // FontAwesome code point
     uint32_t total_ms;
     uint8_t speed_count;
+    int16_t partner;                        // its partner's index in a set of two, or -1
 } player_tune_brief_t;
 bool player_tune_brief(uint16_t tune, player_tune_brief_t *out);

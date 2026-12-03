@@ -33,3 +33,19 @@ colour: #2EC4B6
 - `colour:` is `#RRGGBB`; it tints the icon and the glow behind it. Without it the tune gets a bright colour picked
   from its title, the same every time.
 - Run `./sync-tunes` after changing either.
+
+## Sets of two
+
+`markers/sets.txt` pairs tunes that are played together, one pair per line:
+
+```
+Clare Jig + Nóra Chríonna
+```
+
+- Write each title exactly as its recording is named (case and spaces don't matter; "The", "Jig" and the kind of
+  apostrophe do). A tune can be in one pair only.
+- A pair whose recording isn't there yet is fine: `./sync-tunes` lists it as waiting and uses it once it is.
+- On the board, a paired tune's list page has Single | Set. In a set, the tune you chose plays first: its slow play,
+  then its partner's slow play, then both medium plays, and so on. If the two have different numbers of plays, the
+  set uses as many as both have (first with first, last with last).
+- Run `./sync-tunes` after changing the file.

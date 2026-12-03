@@ -44,6 +44,12 @@ static const char *TAG = "ui";
 #define TIME_Y            34
 #define SUB_Y             78
 #define PAUSE_Y           -122
+// Tune list pages: no length (user, 2026-12-03: too crowded), so the sub line sits right under the title, and a
+// paired tune's Single | Set sits below it, sized like the Audio output page's Jack | Bluetooth.
+#define LIST_SUB_Y        16     // just below a 2-line title (its box ends at -2)
+#define SET_PILL_Y        64     // 270 x 60: 34..94 from the centre, corners 164 px out (inside the ring's 170)
+#define SET_PILL_W        270
+#define SET_PILL_H        60
 
 // Timeline ring: the whole tune round the edge, one segment per speed.
 #define TL_GAP_D10        40     // 4 degrees between segments
@@ -78,6 +84,7 @@ static lv_color_t speed_colour(uint8_t index, uint8_t count) { return lv_color_h
 // Touched only from the LVGL task (timers and event callbacks).
 static lv_obj_t *s_scr, *s_title, *s_time, *s_sub, *s_icon, *s_pause;
 static lv_obj_t *s_tl, *s_tl_seg[TUNE_INDEX_MAX_MARKERS];
+static lv_obj_t *s_tl_notch[TUNE_INDEX_MAX_MARKERS];   // set: small dark nick where the partner takes over
 static uint8_t s_tl_count;
 static int32_t s_tl_a0[TUNE_INDEX_MAX_MARKERS], s_tl_a1[TUNE_INDEX_MAX_MARKERS];
 static uint32_t s_tl_bounds[TUNE_INDEX_MAX_MARKERS + 1];
@@ -90,6 +97,8 @@ static battery_t s_battery;
 static lv_obj_t *s_list, *s_col, *s_list_arc;
 static lv_obj_t **s_rows;           // the real pages (the column also holds two copies: logic/list_wrap.h)
 static player_tune_brief_t *s_briefs;
+static bool *s_list_set;            // per tune: Set chosen on its page (only for tunes with a partner)
+static uint16_t s_list_playing;     // the tune playing when the list was opened
 // Rows 0..s_tune_rows-1 are tunes, then the menu pages: Shuffle, Audio output, the guide.
 static uint16_t s_tune_rows;
 #define ROW_SHUFFLE  (s_tune_rows)
@@ -881,6 +890,7 @@ static void list_close(const char *why, bool slide_back)
 }
 
 static void row_event(lv_event_t *e);
+static void set_pill_event(lv_event_t *e);
 static lv_obj_t *title_label(lv_obj_t *parent);
 
 static lv_obj_t *list_page(uint16_t i)
@@ -894,13 +904,13 @@ static lv_obj_t *list_page(uint16_t i)
     if (i == ROW_SHUFFLE) {   // Shuffle: LVGL's built-in shuffle symbol where a tune's icon goes
         lv_label_set_text(label(page, &lv_font_montserrat_48, COL_SETTINGS, ICON_Y), LV_SYMBOL_SHUFFLE);
         lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "Shuffle");
-        lv_label_set_text(label(page, UI_FONT_SMALL, COL_DIM, SUB_Y), "a random tune");
+        lv_label_set_text(label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y), "a random tune");
         return page;
     }
     if (i == ROW_SPEAKER) {   // Audio output: a speaker symbol where a tune's icon goes
         lv_label_set_text(label(page, &lv_font_montserrat_48, COL_SETTINGS, ICON_Y), LV_SYMBOL_VOLUME_MAX);
         lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "Audio output");
-        lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, SUB_Y);
+        lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y);
         lv_obj_set_user_data(sub, (void *)2);   // marks the line list_open rewrites (where the sound goes)
         return page;
     }
@@ -918,7 +928,7 @@ static lv_obj_t *list_page(uint16_t i)
         lv_label_set_text(q, "?");
         lv_obj_center(q);
         lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "How to use");
-        lv_label_set_text(label(page, UI_FONT_SMALL, COL_DIM, SUB_Y), "the controls");
+        lv_label_set_text(label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y), "the controls");
         return page;
     }
     const player_tune_brief_t *b = &s_briefs[i];
@@ -928,16 +938,33 @@ static lv_obj_t *list_page(uint16_t i)
     text_utf8(b->icon, glyph);
     lv_label_set_text(label(page, UI_FONT_ICON, c, ICON_Y), b->icon ? glyph : "");
 #endif
-    char shown[TUNE_INDEX_MAX_TITLE + 1], len[16];
+    char shown[TUNE_INDEX_MAX_TITLE + 1];
     text_for_font(shown, sizeof(shown), b->title);
     lv_obj_t *t = title_label(page);
     lv_label_set_text(t, shown);
-    text_mmss(len, sizeof(len), b->total_ms);
-    lv_label_set_text(label(page, UI_FONT_TIME, COL_DIM, TIME_Y), len);   // length where the time goes
-    lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, SUB_Y);
+    lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y);
     lv_obj_set_user_data(sub, (void *)1);   // marks the line list_open rewrites ("Now playing")
+    lv_obj_set_width(sub, 280);             // "then <partner>" can be long: cut with "..." inside the circle
+    lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
     if (b->speed_count > 1) {
         lv_label_set_text_fmt(sub, "%u speeds", (unsigned)b->speed_count);
+    }
+    if (b->partner >= 0) {   // it has a partner in a set of two: Single | Set at the bottom
+        lv_obj_t *pill = plain(page);
+        lv_obj_set_size(pill, SET_PILL_W, SET_PILL_H);
+        lv_obj_align(pill, LV_ALIGN_CENTER, 0, SET_PILL_Y);
+        lv_obj_set_style_radius(pill, SET_PILL_H / 2, 0);
+        lv_obj_set_style_bg_color(pill, COL_RING_BG, 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+        lv_obj_set_user_data(pill, (void *)3);   // marks the pill (list_mark_pages restyles it)
+        for (int h = 0; h < 2; h++) {
+            lv_obj_t *half = spk_box(pill, SET_PILL_W / 2 - 4, SET_PILL_H - 8, true, set_pill_event,
+                                     (void *)(uintptr_t)h);
+            lv_obj_set_style_bg_color(half, COL_ACCENT, 0);   // amber, like the tune pages' ring
+            lv_obj_align(half, h ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID, h ? -4 : 4, 0);
+            spk_box_label(half, h ? "Set" : "Single", COL_TEXT);   // as on the Audio output page
+            spk_seg_style(half, h == 0);
+        }
     }
     return page;
 }
@@ -946,11 +973,14 @@ static bool list_build(uint16_t tunes)
 {
     s_rows = calloc((size_t)tunes + MENU_ROWS, sizeof(*s_rows));
     s_briefs = heap_caps_calloc(tunes, sizeof(*s_briefs), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_rows || !s_briefs) {
+    s_list_set = calloc(tunes, sizeof(*s_list_set));
+    if (!s_rows || !s_briefs || !s_list_set) {
         free(s_rows);
         free(s_briefs);
+        free(s_list_set);
         s_rows = NULL;
         s_briefs = NULL;
+        s_list_set = NULL;
         return false;
     }
     s_tune_rows = tunes;
@@ -959,6 +989,7 @@ static bool list_build(uint16_t tunes)
         if (!player_tune_brief(i, &s_briefs[i])) {
             strlcpy(s_briefs[i].title, "?", sizeof(s_briefs[i].title));
             s_briefs[i].colour = 0x8C8C8C;
+            s_briefs[i].partner = -1;
         }
     }
     list_page((uint16_t)(s_row_count - 1u));   // copy of the last page, above the first (logic/list_wrap.h)
@@ -969,35 +1000,42 @@ static bool list_build(uint16_t tunes)
     return true;
 }
 
-// The sub line of tune page i: "Now playing" on the current tune, else its number of speeds.
-static void list_mark_playing(uint16_t playing)
+// Each tune page's sub line: "Now playing" on the tune playing, "then <partner>" when Set is chosen, else its number
+// of speeds; and its Single | Set pill. Copies of pages included (logic/list_wrap.h).
+static void list_mark_pages(void)
 {
-    for (uint32_t c = 0; c < lv_obj_get_child_cnt(s_col); c++) {   // every page, the copies included
+    for (uint32_t c = 0; c < lv_obj_get_child_cnt(s_col); c++) {
         lv_obj_t *pg = lv_obj_get_child(s_col, (int32_t)c);
         uint16_t i = (uint16_t)(uintptr_t)lv_obj_get_user_data(pg);
         if (i >= s_tune_rows) {
             continue;
         }
-        lv_obj_t *sub = NULL;
+        bool set = s_list_set[i] && s_briefs[i].partner >= 0;
         for (uint32_t k = 0; k < lv_obj_get_child_cnt(pg); k++) {
             lv_obj_t *ch = lv_obj_get_child(pg, (int32_t)k);
-            if (lv_obj_get_user_data(ch) == (void *)1) {
-                sub = ch;
+            if (lv_obj_get_user_data(ch) == (void *)3) {   // the pill
+                spk_seg_style(lv_obj_get_child(ch, 0), !set);
+                spk_seg_style(lv_obj_get_child(ch, 1), set);
+                continue;
             }
-        }
-        if (!sub) {
-            continue;
-        }
-        if (i == playing) {
-            lv_label_set_text(sub, "Now playing");
-            lv_obj_set_style_text_color(sub, COL_TEXT, 0);
-        } else {
-            if (s_briefs[i].speed_count > 1) {
-                lv_label_set_text_fmt(sub, "%u speeds", (unsigned)s_briefs[i].speed_count);
+            if (lv_obj_get_user_data(ch) != (void *)1) {
+                continue;
+            }
+            if (i == s_list_playing) {
+                lv_label_set_text(ch, "Now playing");
+                lv_obj_set_style_text_color(ch, COL_TEXT, 0);
+                continue;
+            }
+            if (set) {
+                char shown[TUNE_INDEX_MAX_TITLE + 1];
+                text_for_font(shown, sizeof(shown), s_briefs[s_briefs[i].partner].title);
+                lv_label_set_text_fmt(ch, "then %s", shown);
+            } else if (s_briefs[i].speed_count > 1) {
+                lv_label_set_text_fmt(ch, "%u speeds", (unsigned)s_briefs[i].speed_count);
             } else {
-                lv_label_set_text(sub, "");
+                lv_label_set_text(ch, "");
             }
-            lv_obj_set_style_text_color(sub, COL_DIM, 0);
+            lv_obj_set_style_text_color(ch, COL_DIM, 0);
         }
     }
 }
@@ -1036,7 +1074,12 @@ static void list_open(void)
     lv_anim_del(&s_list_pos, NULL);
     s_list_knob_target = false;
     s_spot_row = -1;
-    list_mark_playing(st.tune);
+    s_list_playing = st.tune;
+    memset(s_list_set, 0, s_tune_rows * sizeof(*s_list_set));   // every page starts on Single...
+    if (st.tune < s_tune_rows) {
+        s_list_set[st.tune] = st.set;                             // ...except the tune playing: how it plays now
+    }
+    list_mark_pages();
     list_mark_speaker();
     lv_obj_clear_flag(s_list, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(s_list);
@@ -1082,7 +1125,7 @@ static void row_event(lv_event_t *e)
             uint16_t pick = shuffle_pick(s_tune_rows, st.tune, esp_random());
             ESP_LOGI(TAG, "shuffle: tune %u -> %u", (unsigned)st.tune + 1u, (unsigned)pick + 1u);
             if (pick != st.tune) {   // only one tune: nothing else to play
-                player_task_select_tune(pick);
+                player_task_select_tune(pick, false);   // shuffle plays single tunes
             }
             list_close("shuffle", false);
             return;
@@ -1099,10 +1142,29 @@ static void row_event(lv_event_t *e)
         }
         player_status_t st;
         player_status_get(&st);
-        if (i != st.tune) {
-            player_task_select_tune(i);
+        bool set = s_list_set[i] && s_briefs[i].partner >= 0;
+        bool same = i == st.tune && set == st.set;
+        if (!same) {
+            player_task_select_tune(i, set);
         }
-        list_close(i != st.tune ? "tune chosen" : "current tune tapped", false);
+        list_close(same ? "current tune tapped" : set ? "set chosen" : "tune chosen", false);
+    }
+}
+
+// Single | Set on a paired tune's page: only switches what tapping the page will play.
+static void set_pill_event(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_list_open) {
+        return;
+    }
+    lv_obj_t *page = lv_obj_get_parent(lv_obj_get_parent(lv_event_get_target(e)));   // half -> pill -> page
+    uint16_t i = (uint16_t)(uintptr_t)lv_obj_get_user_data(page);
+    bool set = lv_event_get_user_data(e) != NULL;
+    s_list_input_ms = lv_tick_get();
+    if (i < s_tune_rows && s_list_set[i] != set) {
+        s_list_set[i] = set;
+        list_mark_pages();
+        ESP_LOGI(TAG, "list: \"%s\" -> %s", s_briefs[i].title, set ? "Set" : "Single");
     }
 }
 
@@ -1197,6 +1259,21 @@ static void timeline_build(const player_status_t *st)
         lv_obj_set_style_arc_color(a, c, LV_PART_MAIN);
         lv_obj_set_style_arc_color(a, c, LV_PART_INDICATOR);
         lv_obj_clear_flag(a, LV_OBJ_FLAG_HIDDEN);
+    }
+    // Set: a small dark nick on the ring where the partner takes over inside each speed.
+    for (uint8_t i = 0; i < TUNE_INDEX_MAX_MARKERS; i++) {
+        lv_obj_t *n = s_tl_notch[i];
+        if (!st->set || i >= s_tl_count) {
+            lv_obj_add_flag(n, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        // Same mapping as the played part: the handover time's angle inside segment i (tenths of a degree from
+        // the top, clockwise), then onto the ring's middle line (radius 173: the arcs are 352 px across, 6 px wide).
+        double a = timeline_played_d10(s_tl_bounds, i, st->handover_ms[i], s_tl_a0, s_tl_a1) * M_PI / 1800.0;
+        lv_coord_t x = (lv_coord_t)lround(BSP_LCD_H_RES / 2.0 + 173.0 * sin(a));
+        lv_coord_t y = (lv_coord_t)lround(BSP_LCD_V_RES / 2.0 - 173.0 * cos(a));
+        lv_obj_set_pos(n, x - 2, y - 2);
+        lv_obj_clear_flag(n, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -1479,7 +1556,7 @@ static void ui_refresh(lv_timer_t *t)
         lv_label_set_text(s_time, buf);
     }
     bool tune_changed = first || st.tune_id != s_shown.tune_id || st.speed_count != s_shown.speed_count ||
-                        st.total_ms != s_shown.total_ms;
+                        st.total_ms != s_shown.total_ms || st.set != s_shown.set;
     bool speed_changed = tune_changed || st.speed != s_shown.speed;
     if (tune_changed) {
         timeline_build(&st);
@@ -1539,8 +1616,8 @@ static void ui_refresh(lv_timer_t *t)
 
     // Remember where we are (NVS), sparingly: logic/controls.h resume_should_save.
     if (st.tune_count && st.state != PLAYER_ERROR && st.state != PLAYER_IDLE &&
-        resume_should_save(&s_saver, now, st.tune_id, st.elapsed_ms, st.state == PLAYER_PLAYING)) {
-        settings_save_resume(st.tune_id, st.elapsed_ms);
+        resume_should_save(&s_saver, now, st.tune_id, st.elapsed_ms, st.set, st.state == PLAYER_PLAYING)) {
+        settings_save_resume(st.tune_id, st.elapsed_ms, st.set);
     }
 }
 
@@ -1609,6 +1686,15 @@ static void build_timeline(void)
         lv_obj_add_flag(a, LV_OBJ_FLAG_HIDDEN);
         s_tl_seg[i] = a;
     }
+    for (uint8_t i = 0; i < TUNE_INDEX_MAX_MARKERS; i++) {   // after the arcs, so drawn on top of them
+        lv_obj_t *n = plain(s_tl);
+        lv_obj_set_size(n, 4, 4);
+        lv_obj_set_style_radius(n, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(n, COL_BG, 0);
+        lv_obj_set_style_bg_opa(n, LV_OPA_COVER, 0);
+        lv_obj_add_flag(n, LV_OBJ_FLAG_HIDDEN);
+        s_tl_notch[i] = n;
+    }
 }
 
 static void build_pause(void)
@@ -1660,8 +1746,9 @@ void ui_start(int32_t volume)
     s_start_ms = lv_tick_get();
     knob_seek_init(&s_seek);
     uint32_t id, ms;
-    if (settings_resume(&id, &ms)) {
-        resume_saver_init(&s_saver, lv_tick_get(), id, ms);   // don't rewrite what NVS already holds
+    bool set;
+    if (settings_resume(&id, &ms, &set)) {
+        resume_saver_init(&s_saver, lv_tick_get(), id, ms, set);   // don't rewrite what NVS already holds
     }
     bool guide_seen = settings_guide_seen();
     if (!bsp_display_lock(-1)) {

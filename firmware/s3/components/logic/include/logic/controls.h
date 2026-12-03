@@ -66,16 +66,18 @@ tap_t tap_detector_poll(tap_detector_t *d, uint32_t now_ms);
 typedef struct {
     bool saved_any;
     uint32_t tune_id, position_ms;     // what is in NVS
+    bool set;                          // ... and whether it is the tune's set of two
     uint32_t last_save_ms;
     uint32_t seen_position_ms, seen_since_ms;
 } resume_saver_t;
 
 // Start from what NVS already holds (so booting doesn't rewrite it). Zeroed struct = nothing saved yet.
-void resume_saver_init(resume_saver_t *r, uint32_t now_ms, uint32_t tune_id, uint32_t position_ms);
-// Called regularly with the player's state. True = write (tune_id, position_ms) now; the saver assumes it was.
-// Saves: on a tune change, every RESUME_PLAYING_SAVE_MS while playing, and once the position is settled while
-// paused/ended (so pausing or seeking while paused is remembered).
-bool resume_should_save(resume_saver_t *r, uint32_t now_ms, uint32_t tune_id, uint32_t position_ms, bool playing);
+void resume_saver_init(resume_saver_t *r, uint32_t now_ms, uint32_t tune_id, uint32_t position_ms, bool set);
+// Called regularly with the player's state. True = write (tune_id, position_ms, set) now; the saver assumes it was.
+// Saves: on a tune change or a Single <-> Set change, every RESUME_PLAYING_SAVE_MS while playing, and once the
+// position is settled while paused/ended (so pausing or seeking while paused is remembered).
+bool resume_should_save(resume_saver_t *r, uint32_t now_ms, uint32_t tune_id, uint32_t position_ms, bool set,
+                        bool playing);
 
 // ---- shuffle ----------------------------------------------------------------------------------------------------
 // A random tune that is not `current` (0..count-1), from any random number r: one of the other count-1 tunes, each

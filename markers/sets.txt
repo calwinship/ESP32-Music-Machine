@@ -1,0 +1,34 @@
+# Sets of two: one pair per line, "Title A + Title B". The tune you choose plays first, then its partner.
+# Write each title exactly as its recording is named in recordings/ (without .m4a); upper/lower case and extra
+# spaces don't matter, but "The", "Jig" and the kind of apostrophe do. A tune can be in one pair only.
+# Pairs whose recording isn't there yet are fine: ./sync-tunes lists them as waiting and uses them once it is.
+# From the user's set list, 2026-12-02.
+
+# Jigs
+Clare Jig + Nóra Chríonna
+The Rolling Wave + The Kesh Jig
+Out in the Ocean + Over the Water to Charlie
+Sliabh Russell Jig + Jim Ward's Jig
+The Returned Yank + Banish Misfortune
+The Pipe on the Hob + The Hag at the Churn
+
+# Reels
+Donald Blue + The Blacksmith
+The Wise Maid + Cup of Tea
+Johnny's Gone to France + Sporting Paddy
+Sally Gardens + Silver Spear
+
+# Polkas
+Tripping to the Well + Neilí's
+The Wedding Polka + The Prelude Polka
+The Bog Down in the Valley-O + Egan's
+Toureendarby + The Rambling Sailor
+
+# Hornpipes (The Harvest Home + The Boys of Bluehill is already one recording)
+Bonaparte's March + The Fairies' Hornpipe
+
+# Slip jigs
+The Swaggering Jig + The Kid on the Mountain
+
+# Slides
+The Lonesome Road to Dingle (Brosna) + Danny Ab's (O'Keefe's)

@@ -36,6 +36,7 @@ static int g_checks, g_failures;
     } while (0)
 
 #define FIXTURE "tests/host/fixtures/index_v2.bin"
+#define FIXTURE_V3 "tests/host/fixtures/index_v3.bin"   // same tunes, paired as a set
 
 static uint8_t *load(const char *path, size_t *len)
 {
@@ -116,10 +117,54 @@ static void test_fixture_from_python_writer(void)
     free(buf);
 }
 
-static void test_every_truncation_is_rejected(void)
+// v3 (sets of two): the same two tunes, each the other's partner. v2 files (above) still open, with no partners.
+static void test_v3_fixture_has_partners(void)
 {
     size_t len;
-    uint8_t *buf = load(FIXTURE, &len);
+    uint8_t *buf = load(FIXTURE_V3, &len);
+    tune_index_t ix;
+    CHECK_EQ(tune_index_open(&ix, buf, len), TUNE_INDEX_OK);
+    CHECK_EQ(ix.version, 3);
+    tune_info_t a, b;
+    CHECK(tune_index_get(&ix, 0, &a));
+    CHECK(tune_index_get(&ix, 1, &b));
+    CHECK_STR(a.title, "Clare Jig");
+    CHECK_EQ(a.partner_id, b.tune_id);
+    CHECK_EQ(b.partner_id, a.tune_id);
+    CHECK_EQ(a.colour, 0x2EC4B6);       // the fields after the new one still line up
+    CHECK_EQ(a.markers_ms[1], 2000);
+    uint16_t i = 99;
+    CHECK(tune_index_find(&ix, b.tune_id, &i));
+    CHECK_EQ(i, 1);
+    CHECK(!tune_index_find(&ix, 0x12345678u, &i));
+    CHECK(!tune_index_find(&ix, 0, &i));
+
+    uint8_t *v2 = load(FIXTURE, &len);
+    tune_index_t ix2;
+    CHECK_EQ(tune_index_open(&ix2, v2, len), TUNE_INDEX_OK);
+    CHECK_EQ(ix2.version, 2);
+    CHECK(tune_index_get(&ix2, 0, &a));
+    CHECK_EQ(a.partner_id, 0);
+    free(v2);
+
+    size_t n3;
+    uint8_t *edit = load(FIXTURE_V3, &n3);
+    put32(edit + 16 + 36, a.tune_id);   // a tune paired with itself
+    reseal(edit, n3);
+    CHECK(tune_index_open(&ix2, edit, n3) != TUNE_INDEX_OK);
+    free(edit);
+    edit = load(FIXTURE_V3, &n3);
+    edit[4] = 4;                        // a version this firmware doesn't know
+    reseal(edit, n3);
+    CHECK_EQ(tune_index_open(&ix2, edit, n3), TUNE_INDEX_ERR_HEADER);
+    free(edit);
+    free(buf);
+}
+
+static void test_every_truncation_is_rejected(const char *path)
+{
+    size_t len;
+    uint8_t *buf = load(path, &len);
     tune_index_t ix;
     for (size_t n = 0; n < len; n++) {
         uint8_t *copy = malloc(n ? n : 1);  // exact-size copy so ASan catches any read past the end
@@ -130,10 +175,10 @@ static void test_every_truncation_is_rejected(void)
     free(buf);
 }
 
-static void test_every_bit_flip_is_rejected(void)
+static void test_every_bit_flip_is_rejected(const char *path)
 {
     size_t len;
-    uint8_t *buf = load(FIXTURE, &len);
+    uint8_t *buf = load(path, &len);
     tune_index_t ix;
     int accepted = 0;
     for (size_t i = 0; i < len * 8; i++) {
@@ -399,8 +444,11 @@ int main(void)
 {
     test_crc32_reference();
     test_fixture_from_python_writer();
-    test_every_truncation_is_rejected();
-    test_every_bit_flip_is_rejected();
+    test_v3_fixture_has_partners();
+    test_every_truncation_is_rejected(FIXTURE);
+    test_every_truncation_is_rejected(FIXTURE_V3);
+    test_every_bit_flip_is_rejected(FIXTURE);
+    test_every_bit_flip_is_rejected(FIXTURE_V3);
     test_consistent_but_wrong_records_are_rejected();
     test_seek_plan_maths();
     test_gate_drops_preroll_and_skips_into_target();

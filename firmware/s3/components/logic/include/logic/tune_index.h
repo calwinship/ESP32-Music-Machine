@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define TUNE_INDEX_VERSION     2   // v2 added icon + colour
+#define TUNE_INDEX_VERSION     3   // v2 added icon + colour, v3 the partner (sets of two); v2 is still read
 #define TUNE_INDEX_MAX_MARKERS 8
 #define TUNE_INDEX_MAX_TITLE   100   // bytes of UTF-8
 #define TUNE_INDEX_MAX_NAME    12    // 8.3 file name
@@ -27,6 +27,7 @@ typedef struct {
     const uint8_t *data;     // caller keeps the buffer alive
     size_t len;
     uint16_t count;
+    uint16_t version;        // 2 or 3
 } tune_index_t;
 
 typedef struct {
@@ -41,6 +42,7 @@ typedef struct {
     uint8_t marker_count;
     uint16_t icon;               // FontAwesome codepoint (U+E000..U+F8FF), drawn with the icon font
     uint32_t colour;             // tune theme colour, 0x00RRGGBB
+    uint32_t partner_id;         // tune ID of its partner in a set of two (markers/sets.txt); 0 = none
     char file_name[TUNE_INDEX_MAX_NAME + 1];
     char title[TUNE_INDEX_MAX_TITLE + 1];
     uint32_t markers_ms[TUNE_INDEX_MAX_MARKERS];  // start of each play, increasing
@@ -54,6 +56,8 @@ const char *tune_index_err_str(tune_index_err_t e);
 
 // Tune i (0-based, in title order). Returns false if i >= count.
 bool tune_index_get(const tune_index_t *ix, uint16_t i, tune_info_t *out);
+// The tune with this ID: true and *i = its position, or false if there is none (also for id 0).
+bool tune_index_find(const tune_index_t *ix, uint32_t tune_id, uint16_t *i);
 
 // Where decoding must start for any target sample inside second s (s < seconds_count).
 void tune_second(const tune_info_t *t, uint32_t s, uint32_t *byte_offset, uint32_t *start_frame);

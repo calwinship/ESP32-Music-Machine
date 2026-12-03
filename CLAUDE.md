@@ -32,7 +32,8 @@ in progress; factory image backed up, `docs/backups.md`).
   Its CMake adds an unquoted `-L` that breaks on the space in this repo's path; `firmware/s3/CMakeLists.txt` drops it.
 
 ## Layout
-- `firmware/s3/main/`: app wiring and UI (thin); `player_task.c` = file -> MP3 decoder -> I2S (decisions live in logic);
+- `firmware/s3/main/`: app wiring and UI (thin); `player_task.c` = program (one tune, or a set of two: `logic/program.h`)
+  -> per-tune lane (file + MP3 decoder; the next lane is prepared ahead) -> output (decisions live in logic);
   `ui.c` = tune screen, timeline ring, endless paged tune list (`logic/list_wrap.h`), Shuffle page, Audio output page (Jack | Bluetooth, remembered devices,
   search), guide, sync screen (input table in `ui.h`); `settings.c` = NVS;
   `link_task.c` = USB link to sync-tunes (player mode: info + restart into sync mode; sync mode: SD writes)
@@ -53,7 +54,10 @@ in progress; factory image backed up, `docs/backups.md`).
   play start (play 1 by loudness, later plays by tempo: `propose_play_starts`, measured on the 16 hand-set files) and
   writes it automatically (user's request, 2026-11-26). Existing files: changed only by the user (`./mark` or by hand);
   **never overwrite or edit one without asking.** Format: `markers/README.md`
-- `markers/` files may also set `icon:` (name from `tools/icons.txt`) and `colour: #RRGGBB`; both go into INDEX.BIN v2
+- `markers/` files may also set `icon:` (name from `tools/icons.txt`) and `colour: #RRGGBB`; both go into INDEX.BIN
+- `markers/sets.txt` (git-tracked, the user's): sets of two, `Title A + Title B` per line; INDEX.BIN v3 stores each
+  tune's partner (firmware still reads v2). The chosen tune plays first; section N = A play N then B play N, 300 ms
+  pause between; uneven play counts keep first/last. Single | Set on a paired tune's list page; resume keeps the mode
 - Tunes: MP3 CBR mono (listening test 2026-11-15). SD card: 96 kbps (blind test 2026-11-25), **44.1 kHz** (2026-11-26:
   the Bluetooth sender's fixed input rate, so the board never resamples). Flash: 32 kbps (what fits), 32 kHz, jack only.
   The firmware takes the rate per tune from INDEX.BIN; tune ID = FNV-1a of the normalised title
