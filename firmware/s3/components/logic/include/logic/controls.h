@@ -77,6 +77,11 @@ void resume_saver_init(resume_saver_t *r, uint32_t now_ms, uint32_t tune_id, uin
 // paused/ended (so pausing or seeking while paused is remembered).
 bool resume_should_save(resume_saver_t *r, uint32_t now_ms, uint32_t tune_id, uint32_t position_ms, bool playing);
 
+// ---- shuffle ----------------------------------------------------------------------------------------------------
+// A random tune that is not `current` (0..count-1), from any random number r: one of the other count-1 tunes, each
+// as likely. With 1 tune (or none) there is no other: returns current.
+uint16_t shuffle_pick(uint16_t count, uint16_t current, uint32_t r);
+
 // ---- click-free transitions ----------------------------------------------------------------------------------
 #define FADE_SAMPLES 160   // 5 ms at 32 kHz
 

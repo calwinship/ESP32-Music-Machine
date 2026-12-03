@@ -9,6 +9,7 @@
 #include "esp32_link.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "logic/battery.h"
 #include "logic/chip_link.h"
 #include "logic/controls.h"
@@ -89,7 +90,12 @@ static battery_t s_battery;
 static lv_obj_t *s_list, *s_col, *s_list_arc;
 static lv_obj_t **s_rows;           // the real pages (the column also holds two copies: logic/list_wrap.h)
 static player_tune_brief_t *s_briefs;
-static uint16_t s_tune_rows;        // rows 0..s_tune_rows-1 are tunes; the last row is the guide
+// Rows 0..s_tune_rows-1 are tunes, then the menu pages: Shuffle, Audio output, the guide.
+static uint16_t s_tune_rows;
+#define ROW_SHUFFLE  (s_tune_rows)
+#define ROW_SPEAKER  (s_tune_rows + 1u)
+#define ROW_GUIDE    (s_tune_rows + 2u)
+#define MENU_ROWS    3u
 static uint16_t s_row_count;
 static int32_t s_spot_row = -1;     // page the list ring was last drawn for
 static bool s_list_open;
@@ -302,9 +308,9 @@ static void guide_build(void)
 #define SPK_PITCH       (SPK_ROW_H + 8)   // row + gap: the knob scrolls by this
 #define SPK_PENDING_MS  1500              // Jack/Bluetooth tapped: show it until the ESP32 confirms, at most this
 #define SPK_PICK_MS     12000             // device tapped: "Connecting..." on it until the ESP32 switches, at most this
-#define JACK_ANGLE_DEG  146               // where the 3.5 mm jack is, clockwise from 12 o'clock (user: bottom right,
-                                          // beside the USB-C connector). 135 and then 142 pointed a bit high (user,
-                                          // 2026-12-03: 7 then 4 degrees lower); 146 not seen on the board yet
+#define JACK_ANGLE_DEG  148               // where the 3.5 mm jack is, clockwise from 12 o'clock (user: bottom right,
+                                          // beside the USB-C connector). Tuned by eye on 2026-12-03: 135 -> 142 ->
+                                          // 146 (user: points at the jack) -> 148 (user: "another 2 degrees")
 
 static void spk_name_text(const chip_link_device_t *d, char *out, size_t n)
 {
@@ -835,7 +841,7 @@ static void spk_build(void)
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
 // or turn the knob to move; the ring shows where you are in the list (amber on tunes, blue on settings). After the
-// tunes, the settings pages: Audio output, then the guide. The list is endless: after the guide comes the first
+// tunes, the menu pages: Shuffle, Audio output, then the guide. The list is endless: after the guide comes the first
 // tune again, both ways (logic/list_wrap.h: a copy of the last page sits above the first, and of the first below
 // the last).
 static void list_restyle(void)
@@ -885,14 +891,20 @@ static lv_obj_t *list_page(uint16_t i)
     lv_obj_clear_flag(page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_user_data(page, (void *)(uintptr_t)i);
     lv_obj_add_event_cb(page, row_event, LV_EVENT_ALL, NULL);
-    if (i == s_tune_rows) {   // Audio output: a speaker symbol where a tune's icon goes
+    if (i == ROW_SHUFFLE) {   // Shuffle: LVGL's built-in shuffle symbol where a tune's icon goes
+        lv_label_set_text(label(page, &lv_font_montserrat_48, COL_SETTINGS, ICON_Y), LV_SYMBOL_SHUFFLE);
+        lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "Shuffle");
+        lv_label_set_text(label(page, UI_FONT_SMALL, COL_DIM, SUB_Y), "a random tune");
+        return page;
+    }
+    if (i == ROW_SPEAKER) {   // Audio output: a speaker symbol where a tune's icon goes
         lv_label_set_text(label(page, &lv_font_montserrat_48, COL_SETTINGS, ICON_Y), LV_SYMBOL_VOLUME_MAX);
         lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "Audio output");
         lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, SUB_Y);
         lv_obj_set_user_data(sub, (void *)2);   // marks the line list_open rewrites (where the sound goes)
         return page;
     }
-    if (i > s_tune_rows) {   // the guide: a ring with a "?" where a tune's icon goes
+    if (i == ROW_GUIDE) {   // the guide: a ring with a "?" where a tune's icon goes
         lv_obj_t *help = plain(page);
         lv_obj_set_size(help, 50, 50);
         lv_obj_align(help, LV_ALIGN_CENTER, 0, ICON_Y);
@@ -932,7 +944,7 @@ static lv_obj_t *list_page(uint16_t i)
 
 static bool list_build(uint16_t tunes)
 {
-    s_rows = calloc((size_t)tunes + 2u, sizeof(*s_rows));
+    s_rows = calloc((size_t)tunes + MENU_ROWS, sizeof(*s_rows));
     s_briefs = heap_caps_calloc(tunes, sizeof(*s_briefs), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_rows || !s_briefs) {
         free(s_rows);
@@ -942,7 +954,7 @@ static bool list_build(uint16_t tunes)
         return false;
     }
     s_tune_rows = tunes;
-    s_row_count = (uint16_t)(tunes + 2u);   // + Audio output + guide
+    s_row_count = (uint16_t)(tunes + MENU_ROWS);   // + Shuffle, Audio output, guide
     for (uint16_t i = 0; i < tunes; i++) {   // cache: tune_index_get walks the index from the start each time
         if (!player_tune_brief(i, &s_briefs[i])) {
             strlcpy(s_briefs[i].title, "?", sizeof(s_briefs[i].title));
@@ -993,7 +1005,7 @@ static void list_mark_playing(uint16_t playing)
 // Audio output's sub line in the list: "Headphone jack", "J33 · Playing", ...
 static void list_mark_speaker(void)
 {
-    lv_obj_t *page = s_rows[s_tune_rows];
+    lv_obj_t *page = s_rows[ROW_SPEAKER];
     for (uint32_t k = 0; k < lv_obj_get_child_cnt(page); k++) {
         lv_obj_t *ch = lv_obj_get_child(page, (int32_t)k);
         if (lv_obj_get_user_data(ch) != (void *)2) {
@@ -1063,12 +1075,24 @@ static void row_event(lv_event_t *e)
             return;
         }
         uint16_t i = (uint16_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target(e));
-        if (i == s_tune_rows) {
+        if (i == ROW_SHUFFLE) {
+            player_status_t st;
+            player_status_get(&st);
+            // esp_random: the chip's hardware random numbers (no seeding needed)
+            uint16_t pick = shuffle_pick(s_tune_rows, st.tune, esp_random());
+            ESP_LOGI(TAG, "shuffle: tune %u -> %u", (unsigned)st.tune + 1u, (unsigned)pick + 1u);
+            if (pick != st.tune) {   // only one tune: nothing else to play
+                player_task_select_tune(pick);
+            }
+            list_close("shuffle", false);
+            return;
+        }
+        if (i == ROW_SPEAKER) {
             list_close("audio output chosen", false);
             spk_open();
             return;
         }
-        if (i > s_tune_rows) {
+        if (i == ROW_GUIDE) {
             list_close("guide chosen", false);
             guide_open("from the list");
             return;

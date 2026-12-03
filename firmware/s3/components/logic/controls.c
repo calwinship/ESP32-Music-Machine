@@ -155,3 +155,12 @@ bool resume_should_save(resume_saver_t *r, uint32_t now_ms, uint32_t tune_id, ui
     }
     return false;
 }
+
+uint16_t shuffle_pick(uint16_t count, uint16_t current, uint32_t r)
+{
+    if (count <= 1) {
+        return current;
+    }
+    // Step 1..count-1 tunes on from the current one (wrapping): every other tune once, never the current one.
+    return (uint16_t)((current % count + 1u + r % (count - 1u)) % count);
+}

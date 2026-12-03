@@ -33,7 +33,7 @@ in progress; factory image backed up, `docs/backups.md`).
 
 ## Layout
 - `firmware/s3/main/`: app wiring and UI (thin); `player_task.c` = file -> MP3 decoder -> I2S (decisions live in logic);
-  `ui.c` = tune screen, timeline ring, endless paged tune list (`logic/list_wrap.h`), Audio output page (Jack | Bluetooth, remembered devices,
+  `ui.c` = tune screen, timeline ring, endless paged tune list (`logic/list_wrap.h`), Shuffle page, Audio output page (Jack | Bluetooth, remembered devices,
   search), guide, sync screen (input table in `ui.h`); `settings.c` = NVS;
   `link_task.c` = USB link to sync-tunes (player mode: info + restart into sync mode; sync mode: SD writes)
 - Storage: tunes mount read-only at `/tunes` from the SD card if it holds `INDEX.BIN`, else from the `tunes` partition

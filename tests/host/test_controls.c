@@ -282,8 +282,33 @@ static void test_resume_saving(void)
     CHECK(!resume_should_save(&r, 60000, 9, 12000, false));
 }
 
+static void test_shuffle(void)
+{
+    for (uint16_t count = 2; count <= 30; count++) {
+        for (uint16_t cur = 0; cur < count; cur++) {
+            unsigned hits[30] = {0};
+            for (uint32_t r = 0; r < 3u * (count - 1u); r++) {   // every value of r % (count - 1), 3 times
+                uint16_t t = shuffle_pick(count, cur, r);
+                CHECK(t < count);
+                CHECK(t != cur);
+                hits[t]++;
+            }
+            for (uint16_t t = 0; t < count; t++) {   // every other tune can come up, equally often
+                if (t != cur) {
+                    CHECK(hits[t] > 0);
+                    CHECK_EQ(hits[t], 3);
+                }
+            }
+        }
+    }
+    CHECK_EQ(shuffle_pick(2, 0, 0xFFFFFFFFu), 1);   // big r is fine
+    CHECK_EQ(shuffle_pick(1, 0, 12345), 0);           // only one tune: nothing else to play
+    CHECK_EQ(shuffle_pick(0, 0, 7), 0);
+}
+
 int main(void)
 {
+    test_shuffle();
     test_speeds();
     test_resume_find();
     test_taps();
