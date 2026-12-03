@@ -12,6 +12,7 @@
 #include "logic/battery.h"
 #include "logic/chip_link.h"
 #include "logic/controls.h"
+#include "logic/list_wrap.h"
 #include "logic/look.h"
 #include "logic/swipe_back.h"
 #include "player_task.h"
@@ -51,6 +52,7 @@ static const char *TAG = "ui";
 
 #define PAGE_H            BSP_LCD_V_RES   // tune list: one page per tune
 #define LIST_MOVING_MS    100    // the list moved this recently: a touch stops it rather than choosing a tune
+#define LIST_KNOB_ANIM_MS 400    // knob: one page scroll, as long as LVGL's own page scroll took
 
 #define COL_BG            lv_color_hex(0x000000)
 #define COL_TEXT          lv_color_hex(0xF2F2F2)
@@ -85,7 +87,7 @@ static lv_obj_t *s_batt, *s_batt_fill;
 static battery_t s_battery;
 
 static lv_obj_t *s_list, *s_col, *s_list_arc;
-static lv_obj_t **s_rows;
+static lv_obj_t **s_rows;           // the real pages (the column also holds two copies: logic/list_wrap.h)
 static player_tune_brief_t *s_briefs;
 static uint16_t s_tune_rows;        // rows 0..s_tune_rows-1 are tunes; the last row is the guide
 static uint16_t s_row_count;
@@ -94,7 +96,9 @@ static bool s_list_open;
 static uint32_t s_list_input_ms;
 static int32_t s_list_sel;          // row the list is at (or is animating to)
 static uint32_t s_list_scroll_ms;   // last time the list moved (flick, snap or knob)
-static bool s_list_knob_target;     // s_list_sel was set by the knob; don't overwrite it from a half-way scroll
+static bool s_list_knob_target;     // the knob is animating the list to s_list_sel; don't overwrite it half-way
+static int32_t s_list_pos;          // knob: unwrapped position in px (row r at r * PAGE_H; goes past the ends)
+static int32_t s_list_target;       // knob: unwrapped row it is animating to
 static bool s_press_while_moving;   // this touch landed on a moving list: it stops it, it doesn't choose
 static bool s_list_gesture;         // this touch on the list became a swipe: not a tap
 
@@ -298,9 +302,9 @@ static void guide_build(void)
 #define SPK_PITCH       (SPK_ROW_H + 8)   // row + gap: the knob scrolls by this
 #define SPK_PENDING_MS  1500              // Jack/Bluetooth tapped: show it until the ESP32 confirms, at most this
 #define SPK_PICK_MS     12000             // device tapped: "Connecting..." on it until the ESP32 switches, at most this
-#define JACK_ANGLE_DEG  142               // where the 3.5 mm jack is, clockwise from 12 o'clock (user: bottom right,
-                                          // beside the USB-C connector). 135 pointed a bit high (user, 2026-12-03:
-                                          // "maybe 7 degrees" lower); 142 not seen on the board yet
+#define JACK_ANGLE_DEG  146               // where the 3.5 mm jack is, clockwise from 12 o'clock (user: bottom right,
+                                          // beside the USB-C connector). 135 and then 142 pointed a bit high (user,
+                                          // 2026-12-03: 7 then 4 degrees lower); 146 not seen on the board yet
 
 static void spk_name_text(const chip_link_device_t *d, char *out, size_t n)
 {
@@ -831,24 +835,18 @@ static void spk_build(void)
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
 // or turn the knob to move; the ring shows where you are in the list (amber on tunes, blue on settings). After the
-// tunes, the settings pages: Audio output, then the guide.
+// tunes, the settings pages: Audio output, then the guide. The list is endless: after the guide comes the first
+// tune again, both ways (logic/list_wrap.h: a copy of the last page sits above the first, and of the first below
+// the last).
 static void list_restyle(void)
 {
-    int32_t y = lv_obj_get_scroll_y(s_col), page = (y + PAGE_H / 2) / PAGE_H;
-    page = page < 0 ? 0 : page >= s_row_count ? s_row_count - 1 : page;
+    int32_t y = lv_obj_get_scroll_y(s_col), page = wrap_row_at(y, s_row_count, PAGE_H);
     s_spot_row = page;
-    // Position in the list: a short arc on the ring, moving smoothly as the list scrolls.
-    int32_t span = 360 / s_row_count, total = PAGE_H * (s_row_count - 1);
-    int32_t start = total > 0 ? y * (360 - span) / total : 0;
-    start = start < 0 ? 0 : start > 360 - span ? 360 - span : start;
-    lv_arc_set_angles(s_list_arc, (uint16_t)start, (uint16_t)(start + span));
+    // Position in the list: a short arc going round the ring as the list goes round (so it wraps too).
+    int32_t span = 360 / s_row_count;
+    int32_t start = wrap_pos_of(y, s_row_count, PAGE_H) * 360 / (s_row_count * PAGE_H);
+    lv_arc_set_angles(s_list_arc, (uint16_t)start, (uint16_t)((start + span) % 360));   // end < start: arc crosses the top
     lv_obj_set_style_arc_color(s_list_arc, page >= s_tune_rows ? COL_SETTINGS : COL_ACCENT, LV_PART_INDICATOR);
-}
-
-static int32_t list_row_at_scroll(void)
-{
-    int32_t i = (lv_obj_get_scroll_y(s_col) + PAGE_H / 2) / PAGE_H;
-    return i < 0 ? 0 : i >= s_row_count ? s_row_count - 1 : i;
 }
 
 static void fade_out(lv_obj_t *layer)
@@ -951,19 +949,26 @@ static bool list_build(uint16_t tunes)
             s_briefs[i].colour = 0x8C8C8C;
         }
     }
+    list_page((uint16_t)(s_row_count - 1u));   // copy of the last page, above the first (logic/list_wrap.h)
     for (uint16_t i = 0; i < s_row_count; i++) {
         s_rows[i] = list_page(i);
     }
+    list_page(0);                              // copy of the first page, below the last
     return true;
 }
 
 // The sub line of tune page i: "Now playing" on the current tune, else its number of speeds.
 static void list_mark_playing(uint16_t playing)
 {
-    for (uint16_t i = 0; i < s_tune_rows; i++) {
+    for (uint32_t c = 0; c < lv_obj_get_child_cnt(s_col); c++) {   // every page, the copies included
+        lv_obj_t *pg = lv_obj_get_child(s_col, (int32_t)c);
+        uint16_t i = (uint16_t)(uintptr_t)lv_obj_get_user_data(pg);
+        if (i >= s_tune_rows) {
+            continue;
+        }
         lv_obj_t *sub = NULL;
-        for (uint32_t k = 0; k < lv_obj_get_child_cnt(s_rows[i]); k++) {
-            lv_obj_t *ch = lv_obj_get_child(s_rows[i], (int32_t)k);
+        for (uint32_t k = 0; k < lv_obj_get_child_cnt(pg); k++) {
+            lv_obj_t *ch = lv_obj_get_child(pg, (int32_t)k);
             if (lv_obj_get_user_data(ch) == (void *)1) {
                 sub = ch;
             }
@@ -1016,13 +1021,14 @@ static void list_open(void)
         return;
     }
     s_list_sel = st.tune < s_tune_rows ? st.tune : 0;
+    lv_anim_del(&s_list_pos, NULL);
     s_list_knob_target = false;
     s_spot_row = -1;
     list_mark_playing(st.tune);
     list_mark_speaker();
     lv_obj_clear_flag(s_list, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(s_list);
-    lv_obj_scroll_to_y(s_col, s_list_sel * PAGE_H, LV_ANIM_OFF);
+    lv_obj_scroll_to_y(s_col, wrap_column_y(s_list_sel * PAGE_H, s_row_count, PAGE_H), LV_ANIM_OFF);
     list_restyle();
     slide(s_list, true);
     s_list_open = true;
@@ -1033,6 +1039,11 @@ static void list_open(void)
 static void list_touched(void)
 {
     s_list_input_ms = lv_tick_get();
+    if (s_list_knob_target) {   // touched while the knob was moving it: finish on the nearest page, as LVGL would
+        lv_anim_del(&s_list_pos, NULL);
+        int32_t y = lv_obj_get_scroll_y(s_col);
+        lv_obj_scroll_to_y(s_col, (y + PAGE_H / 2) / PAGE_H * PAGE_H, LV_ANIM_ON);
+    }
     s_list_knob_target = false;
     s_list_gesture = false;
     s_press_while_moving = lv_tick_get() - s_list_scroll_ms < LIST_MOVING_MS;
@@ -1083,7 +1094,7 @@ static void col_event(lv_event_t *e)
         break;
     case LV_EVENT_SCROLL_END:
         if (!s_list_knob_target) {
-            s_list_sel = list_row_at_scroll();
+            s_list_sel = wrap_row_at(lv_obj_get_scroll_y(s_col), s_row_count, PAGE_H);
         }
         list_restyle();
         break;
@@ -1270,6 +1281,56 @@ static void list_button_event(lv_event_t *e)
     }
 }
 
+// ---- tune list: knob and wrap -----------------------------------------------------------------------------------
+// The knob animates an unwrapped position, so it can go round and round; each frame shows it in the column.
+static void list_pos_anim_cb(void *var, int32_t v)
+{
+    (void)var;
+    s_list_pos = v;
+    lv_obj_scroll_to_y(s_col, wrap_column_y(v, s_row_count, PAGE_H), LV_ANIM_OFF);
+}
+
+static void list_pos_anim_done(lv_anim_t *a)
+{
+    (void)a;
+    s_list_knob_target = false;
+}
+
+static void list_knob(int32_t delta)
+{
+    if (!s_list_knob_target) {   // start from where the list is now (a flick may have moved it)
+        s_list_pos = wrap_pos_of(lv_obj_get_scroll_y(s_col), s_row_count, PAGE_H);
+        s_list_target = (s_list_pos + PAGE_H / 2) / PAGE_H;   // not wrapped: may be s_row_count (= page 0, one on)
+    }
+    s_list_target += delta;
+    s_list_sel = wrap_index(s_list_target, s_row_count);
+    s_list_knob_target = true;
+    lv_anim_del(&s_list_pos, NULL);   // a new click restarts the animation from where it has got to
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, &s_list_pos);
+    lv_anim_set_exec_cb(&a, list_pos_anim_cb);
+    lv_anim_set_values(&a, s_list_pos, s_list_target * PAGE_H);
+    lv_anim_set_time(&a, LIST_KNOB_ANIM_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_ready_cb(&a, list_pos_anim_done);
+    lv_anim_start(&a);
+}
+
+// A flick that came to rest on one of the two copies: move to its twin, which looks the same (no visible change).
+// Done here, not in the scroll event, so it never runs inside LVGL's own scroll handling.
+static void list_settle_on_twin(void)
+{
+    lv_indev_t *indev = lv_indev_get_next(NULL);   // the touch panel
+    if (s_list_knob_target || (indev && indev->proc.state == LV_INDEV_STATE_PRESSED) || lv_anim_get(s_col, NULL)) {
+        return;   // still moving or held
+    }
+    int32_t y = lv_obj_get_scroll_y(s_col), twin = wrap_twin_y(y, s_row_count, PAGE_H);
+    if (twin != y && y % PAGE_H == 0) {
+        lv_obj_scroll_to_y(s_col, twin, LV_ANIM_OFF);
+    }
+}
+
 static void controls_poll(lv_timer_t *t)
 {
     (void)t;
@@ -1288,12 +1349,10 @@ static void controls_poll(lv_timer_t *t)
         // knob does nothing while the guide is up
     } else if (s_list_open) {
         if (delta) {
-            int32_t sel = s_list_sel + delta, last = (int32_t)s_row_count - 1;
-            s_list_sel = sel < 0 ? 0 : sel > last ? last : sel;
-            s_list_knob_target = true;
-            lv_obj_scroll_to_y(s_col, s_list_sel * PAGE_H, LV_ANIM_ON);
+            list_knob(delta);
             s_list_input_ms = now;
         }
+        list_settle_on_twin();
         if (now - s_list_input_ms >= LIST_IDLE_MS) {
             list_close("idle", true);
         }

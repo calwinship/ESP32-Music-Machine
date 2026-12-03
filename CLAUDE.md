@@ -33,7 +33,7 @@ in progress; factory image backed up, `docs/backups.md`).
 
 ## Layout
 - `firmware/s3/main/`: app wiring and UI (thin); `player_task.c` = file -> MP3 decoder -> I2S (decisions live in logic);
-  `ui.c` = tune screen, timeline ring, paged tune list, Audio output page (Jack | Bluetooth, remembered devices,
+  `ui.c` = tune screen, timeline ring, endless paged tune list (`logic/list_wrap.h`), Audio output page (Jack | Bluetooth, remembered devices,
   search), guide, sync screen (input table in `ui.h`); `settings.c` = NVS;
   `link_task.c` = USB link to sync-tunes (player mode: info + restart into sync mode; sync mode: SD writes)
 - Storage: tunes mount read-only at `/tunes` from the SD card if it holds `INDEX.BIN`, else from the `tunes` partition
@@ -45,7 +45,7 @@ in progress; factory image backed up, `docs/backups.md`).
   streaming; SD tunes only, 44.1 kHz); `main/esp32_link.c` + `bsp_esp32.c` = UART link (2 Mbaud, flow control);
   protocol `logic/chip_link.h` (same frames as `link.h`), ESP32 buffer `logic/audio_ring.h`
 - `firmware/s3/components/logic/`: pure C, **no ESP-IDF headers** (knob, CST816, INDEX.BIN parser, seek maths, player
-  state, controls, battery level, `look.h` speed colours + timeline-ring geometry, `link.h` USB link frames + CRC)
+  state, controls, battery level, list wrap, `look.h` speed colours + timeline-ring geometry, `link.h` USB link frames + CRC)
 - `tests/host/`: tests for `logic` (incl. vendor knob equivalence; INDEX.BIN golden fixture shared with Python) and `sync_tunes.py`
 - `tools/monitor.py`: serial capture; survives USB re-enumeration; `--print-port` gives the S3 port only
 - `recordings/`: the user's `.m4a` memos (gitignored; file name = title). `recordings/not-synced/` is ignored by sync
