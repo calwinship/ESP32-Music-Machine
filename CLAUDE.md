@@ -62,6 +62,7 @@ in progress; factory image backed up, `docs/backups.md`).
   the Bluetooth sender's fixed input rate, so the board never resamples). Flash: 32 kbps (what fits), 32 kHz, jack only.
   The firmware takes the rate per tune from INDEX.BIN; tune ID = FNV-1a of the normalised title
 - `docs/backups.md`: factory S3 flash backup checksum (file in `~/esp/backups/`, outside git)
+- `docs/recording-feasibility.md`: on-board recording vs phone upload (study 2026-12-03; recommendation: keep phone → Mac)
 
 ## Rules
 - **Never claim something works on hardware without log evidence or the user's confirmation.** You can't see the
