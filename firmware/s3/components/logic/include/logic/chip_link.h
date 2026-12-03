@@ -16,6 +16,12 @@
 //   'F' flush {index}                 -   drop what is buffered (short fade-out); the next 'A' starts at index
 //   'D' drain                         -   no more audio for now: play out what is buffered, then idle (no underrun)
 //   -                                 's' status (chip_link_status_t), every CHIP_LINK_STATUS_MS
+//   'O' speaker output {on}           -   on/off, kept by the ESP32 (NVS); off = disconnect, no reconnecting
+//   'S' scan                          'd' device found (chip_link_device_t), once per device; then 'n' {count}
+//   'C' choose (chip_link_device_t)   -   use this device from now on (kept in NVS, first in the remembered list;
+//                                         turns output on)
+//   'Q' query                         'i' current speaker (chip_link_device_t; empty if none), then 'k' the remembered
+//                                     devices (chip_link_known_pack); both also sent whenever they change
 // The ESP32 goes back to CHIP_LINK_BAUD_BOOT by itself after CHIP_LINK_FALLBACK_MS without a good frame at any other
 // rate, so a rate that does not work never strands the link; the S3 pings every CHIP_LINK_KEEPALIVE_MS.
 //
@@ -31,7 +37,7 @@
 extern "C" {
 #endif
 
-#define CHIP_LINK_VERSION      2
+#define CHIP_LINK_VERSION      4
 #define CHIP_LINK_BAUD_BOOT    115200
 #define CHIP_LINK_BAUD_RUN     2000000   // 0 errors at 1/2/3 Mbaud (docs/hardware.md, 2026-11-26); 2x what audio needs
 #define CHIP_LINK_FALLBACK_MS  3000
@@ -46,6 +52,12 @@ extern "C" {
 #define CHIP_LINK_AUDIO_PREBUFFER   (CHIP_LINK_AUDIO_RATE / 10)        // 0.1 s buffered before playing starts
 
 enum { CHIP_LINK_SPEAKER_NONE = 0, CHIP_LINK_SPEAKER_CONNECTED = 1, CHIP_LINK_SPEAKER_STREAMING = 2 };
+enum {
+    CHIP_LINK_FLAG_ON = 1,           // speaker output switched on
+    CHIP_LINK_FLAG_HAS_SPEAKER = 2,  // a speaker is chosen
+    CHIP_LINK_FLAG_SCANNING = 4,
+    CHIP_LINK_FLAG_CONNECTING = 8,   // trying to reach the chosen speaker (connecting or waiting to retry)
+};
 
 typedef struct {
     uint32_t read_index;   // S3 index of the next sample the speaker gets
@@ -53,9 +65,38 @@ typedef struct {
     uint32_t underruns;    // times the buffer ran empty while playing
     uint32_t lost;         // samples missing from 'A' frames that never arrived
     uint32_t speaker;      // CHIP_LINK_SPEAKER_*
+    uint32_t flags;        // CHIP_LINK_FLAG_*
 } chip_link_status_t;
 
-#define CHIP_LINK_STATUS_BYTES 20
+#define CHIP_LINK_STATUS_BYTES 24
+
+// A Bluetooth device: wire format addr[6] rssi(i8) name (UTF-8, no terminator, up to CHIP_LINK_NAME_MAX bytes).
+#define CHIP_LINK_NAME_MAX     40
+#define CHIP_LINK_SCAN_MAX     8    // devices reported per scan
+typedef struct {
+    uint8_t addr[6];
+    int8_t rssi;
+    char name[CHIP_LINK_NAME_MAX + 1];   // "" if the device sent none
+} chip_link_device_t;
+
+// Remembered devices (paired before, so they connect without pairing mode): most recently chosen first, at most
+// CHIP_LINK_KNOWN_MAX (choosing a new one drops the oldest).
+#define CHIP_LINK_KNOWN_MAX    4
+#define CHIP_LINK_KNOWN_BYTES  (1 + CHIP_LINK_KNOWN_MAX * (8 + CHIP_LINK_NAME_MAX))
+
+// Puts d first in list (n devices, at most max): moves it up if its address is there (taking d's name, or keeping
+// the old one if d has none), else inserts it and drops the last if full. Returns the new count.
+uint32_t chip_link_known_use(chip_link_device_t *list, uint32_t n, uint32_t max, const chip_link_device_t *d);
+// Wire/NVS format: count(u8), then per device len(u8) + chip_link_device_pack. n is cut to CHIP_LINK_KNOWN_MAX.
+// Returns the length (at most CHIP_LINK_KNOWN_BYTES).
+size_t chip_link_known_pack(const chip_link_device_t *list, uint32_t n, uint8_t *out);
+// Up to max devices into list; returns how many. A truncated or malformed payload keeps the devices before it.
+uint32_t chip_link_known_unpack(const uint8_t *p, size_t n, chip_link_device_t *list, uint32_t max);
+
+// Returns the payload length (at most 7 + CHIP_LINK_NAME_MAX); a longer name is cut at a UTF-8 character boundary.
+size_t chip_link_device_pack(const chip_link_device_t *d, uint8_t *out);
+// False if shorter than 7 bytes. The name is cut to CHIP_LINK_NAME_MAX bytes (at a character boundary).
+bool chip_link_device_unpack(const uint8_t *p, size_t n, chip_link_device_t *d);
 
 void chip_link_status_pack(const chip_link_status_t *s, uint8_t out[CHIP_LINK_STATUS_BYTES]);
 // False if the payload is too short.

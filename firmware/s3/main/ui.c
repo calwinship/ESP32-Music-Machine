@@ -6,11 +6,14 @@
 #include <string.h>
 
 #include "bsp/bsp.h"
+#include "esp32_link.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "logic/battery.h"
+#include "logic/chip_link.h"
 #include "logic/controls.h"
 #include "logic/look.h"
+#include "logic/swipe_back.h"
 #include "player_task.h"
 #include "settings.h"
 #include "ui_fonts.h"
@@ -24,7 +27,7 @@ static const char *TAG = "ui";
 #define UI_REFRESH_MS     100
 #define CONTROLS_MS       20
 #define VOLUME_SAVE_MS    2000   // save volume this long after the last change (limits flash writes)
-#define LIST_IDLE_MS      8000
+#define LIST_IDLE_MS      20000  // the list closes after this long untouched (8 s was too quick, 2026-11-26)
 #define REVEAL_TIMEOUT_MS 1500   // light the screen by then even if the player hasn't reported a tune
 #define FADE_IN_MS        180
 #define BATTERY_SAMPLE_MS 2000
@@ -56,6 +59,7 @@ static const char *TAG = "ui";
 #define COL_RING_BG       lv_color_hex(0x262626)
 #define COL_ACCENT        lv_color_hex(0xF2A33A)   // warm amber
 #define COL_VOLUME        lv_color_hex(0xB388FF)   // violet: the ring while in volume mode
+#define COL_SETTINGS      lv_color_hex(0x5AB0F2)   // sky blue: settings pages (list ring, icons, Audio output page)
 #define COL_BATT          lv_color_hex(0x6A6A6A)   // battery outline: subtle
 #define COL_LOW           lv_color_hex(0xF2A33A)
 #define COL_EMPTY         lv_color_hex(0xFF5A5F)
@@ -96,6 +100,23 @@ static bool s_list_gesture;         // this touch on the list became a swipe: no
 
 static lv_obj_t *s_guide;
 static bool s_guide_open;
+
+static lv_obj_t *s_spk, *s_spk_main, *s_spk_scan;              // Audio output page and its two views
+static lv_obj_t *s_spk_seg[2], *s_spk_note, *s_spk_jack;         // main view: Jack | Bluetooth, link down, jack info
+static lv_obj_t *s_spk_devs, *s_spk_dev_rows[CHIP_LINK_KNOWN_MAX];   // main view: remembered devices
+static chip_link_device_t s_spk_dev[CHIP_LINK_KNOWN_MAX];
+static uint32_t s_spk_dev_n;
+static lv_obj_t *s_spk_hdr, *s_spk_results, *s_spk_rows[CHIP_LINK_SCAN_MAX], *s_spk_again;   // search view
+static chip_link_device_t s_spk_found[CHIP_LINK_SCAN_MAX];
+static uint32_t s_spk_found_n;
+static bool s_spk_open, s_spk_scan_view;
+static int s_spk_on_wanted = -1;    // Jack/Bluetooth tapped: show this until the ESP32 confirms (or SPK_PENDING_MS)
+static uint32_t s_spk_on_ms;
+static chip_link_device_t s_spk_pick;   // device tapped, until the ESP32 reports it in use (s_spk_pick_ms != 0)
+static uint32_t s_spk_pick_ms;
+static int32_t s_spk_knob_row;      // row the knob scrolled the visible list to
+static swipe_back_t s_swipe;
+static lv_obj_t *s_swipe_layer;     // what a swipe moves: the page, or the search view
 
 static knob_seek_t s_seek;
 static volume_mode_t s_vol_mode;
@@ -151,15 +172,16 @@ static lv_obj_t *line(lv_obj_t *parent, const lv_point_t *pts, uint16_t n, lv_co
     return l;
 }
 
-static const lv_point_t k_bar[] = {{0, 0}, {22, 0}};   // one bar of the "three lines" list icon
+static const lv_point_t k_bar[] = {{0, 0}, {22, 0}};       // one bar of the "three lines" list icon
+static const lv_point_t k_bar_big[] = {{0, 0}, {32, 0}};   // the home screen's list button
 
-static lv_obj_t *list_icon(lv_obj_t *parent, lv_color_t c, lv_align_t align, lv_coord_t x, lv_coord_t y)
+static lv_obj_t *list_icon(lv_obj_t *parent, lv_color_t c, lv_align_t align, lv_coord_t x, lv_coord_t y, bool big)
 {
     lv_obj_t *box = plain(parent);
-    lv_obj_set_size(box, 24, 18);
+    lv_obj_set_size(box, big ? 36 : 24, big ? 28 : 18);
     lv_obj_align(box, align, x, y);
     for (int i = -1; i <= 1; i++) {
-        line(box, k_bar, 2, 2, c, LV_ALIGN_CENTER, 0, (lv_coord_t)(i * 7));
+        line(box, big ? k_bar_big : k_bar, 2, big ? 4 : 2, c, LV_ALIGN_CENTER, 0, (lv_coord_t)(i * (big ? 10 : 7)));
     }
     return box;
 }
@@ -229,7 +251,7 @@ static void guide_build(void)
         {"Hold", "volume: turn the knob"},
         {"Slow - Fast", "tap a speed to play it"},
         {"", "all tunes"},                 // left column: the list icon
-        {"In the list", "swipe right to go back"},
+        {"Swipe right", "go back"},
     };
     s_guide = lv_obj_create(s_scr);
     lv_obj_remove_style_all(s_guide);
@@ -251,7 +273,7 @@ static void guide_build(void)
             lv_label_set_text(w, k_rows[i].what);
             lv_obj_align(w, LV_ALIGN_RIGHT_MID, -(BSP_LCD_H_RES / 2 + 30), y);
         } else {
-            list_icon(s_guide, COL_ACCENT, LV_ALIGN_RIGHT_MID, -(BSP_LCD_H_RES / 2 + 30), y);
+            list_icon(s_guide, COL_ACCENT, LV_ALIGN_RIGHT_MID, -(BSP_LCD_H_RES / 2 + 30), y, false);
         }
         lv_obj_t *d = lv_label_create(s_guide);
         lv_obj_set_style_text_font(d, UI_FONT_SMALL, 0);
@@ -264,11 +286,552 @@ static void guide_build(void)
     lv_obj_add_flag(s_guide, LV_OBJ_FLAG_HIDDEN);
 }
 
+// ---- Audio output page ----------------------------------------------------------------------------------------
+// A settings page (blue), opened from the tune list ("Audio output"). Main view, top to bottom: Back; a two-way
+// choice Jack | Bluetooth; then for Jack one line and an arrow at the edge pointing to the board's jack, for
+// Bluetooth the remembered devices (tap one to play on it; the one in use shows its state) and "+ Add device".
+// Add device opens the search view: Back, heading, a ~10 s search for devices in pairing mode, tap one to use it,
+// "Search again". Back (the button, or a swipe right: the view follows the finger, logic/swipe_back.h) goes search
+// view -> main view -> closed. The knob scrolls the visible list one row per click. Touch targets >= 52 px.
+#define SPK_ROW_W       260
+#define SPK_ROW_H       56
+#define SPK_PITCH       (SPK_ROW_H + 8)   // row + gap: the knob scrolls by this
+#define SPK_PENDING_MS  1500              // Jack/Bluetooth tapped: show it until the ESP32 confirms, at most this
+#define SPK_PICK_MS     12000             // device tapped: "Connecting..." on it until the ESP32 switches, at most this
+#define JACK_ANGLE_DEG  142               // where the 3.5 mm jack is, clockwise from 12 o'clock (user: bottom right,
+                                          // beside the USB-C connector). 135 pointed a bit high (user, 2026-12-03:
+                                          // "maybe 7 degrees" lower); 142 not seen on the board yet
+
+static void spk_name_text(const chip_link_device_t *d, char *out, size_t n)
+{
+    if (d->name[0]) {
+        text_for_font(out, n, d->name);
+    } else {
+        snprintf(out, n, "Device %02X:%02X:%02X", d->addr[3], d->addr[4], d->addr[5]);   // it sent no name
+    }
+}
+
+static bool spk_same(const chip_link_device_t *a, const chip_link_device_t *b)
+{
+    return memcmp(a->addr, b->addr, 6) == 0;
+}
+
+// State of the device in use (Bluetooth on, one chosen), for its row and the list's sub line.
+static const char *spk_state_text(const esp32_speaker_info_t *in)
+{
+    if (in->speaker == CHIP_LINK_SPEAKER_STREAMING) {
+        return "Playing";
+    }
+    if (in->speaker == CHIP_LINK_SPEAKER_CONNECTED) {
+        return "Starting...";
+    }
+    return (in->flags & CHIP_LINK_FLAG_CONNECTING) ? "Connecting..." : "Not connected";
+}
+
+// Bluetooth chosen: what the ESP32 reports, or what was just tapped until it confirms (or SPK_PENDING_MS).
+static bool spk_bt_shown(const esp32_speaker_info_t *in)
+{
+    bool on = in->link_up && (in->flags & CHIP_LINK_FLAG_ON);
+    if (s_spk_on_wanted >= 0) {
+        if ((int)on == s_spk_on_wanted || lv_tick_get() - s_spk_on_ms > SPK_PENDING_MS) {
+            s_spk_on_wanted = -1;
+        } else {
+            on = s_spk_on_wanted;
+        }
+    }
+    return on;
+}
+
+static void spk_show_view(bool scan)
+{
+    s_spk_scan_view = scan;
+    s_spk_knob_row = 0;
+    lv_obj_set_x(s_spk_scan, 0);
+    if (scan) {
+        lv_obj_add_flag(s_spk_main, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_spk_scan, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_scroll_to_y(s_spk_results, 0, LV_ANIM_OFF);
+    } else {
+        lv_obj_clear_flag(s_spk_main, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_spk_scan, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void spk_seg_style(lv_obj_t *half, bool selected)
+{
+    lv_obj_set_style_bg_opa(half, selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(half, 0), selected ? COL_BG : COL_TEXT, 0);
+}
+
+static void spk_show(lv_obj_t *o, bool shown)
+{
+    if (shown) {
+        lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// The remembered devices to show: the ESP32's list, with a device just tapped put first until the ESP32 has it.
+static uint32_t spk_devices(chip_link_device_t *out, const esp32_speaker_info_t *in)
+{
+    uint32_t n = esp32_link_known(out);
+    if (s_spk_pick_ms) {
+        bool switched = in->have_current && spk_same(&in->current, &s_spk_pick);
+        if (switched || lv_tick_get() - s_spk_pick_ms > SPK_PICK_MS) {
+            s_spk_pick_ms = 0;
+        } else {
+            n = chip_link_known_use(out, n, CHIP_LINK_KNOWN_MAX, &s_spk_pick);
+        }
+    }
+    return n;
+}
+
+static void spk_refresh(void)
+{
+    esp32_speaker_info_t in;
+    esp32_link_speaker_info(&in);
+    char name[CHIP_LINK_NAME_MAX + 24];
+    bool bt = spk_bt_shown(&in);
+    spk_seg_style(s_spk_seg[0], !bt);
+    spk_seg_style(s_spk_seg[1], bt);
+    spk_show(s_spk_note, !in.link_up);
+    spk_show(s_spk_jack, in.link_up && !bt);
+    spk_show(s_spk_devs, in.link_up && bt);
+    if (in.link_up && bt) {
+        s_spk_dev_n = spk_devices(s_spk_dev, &in);
+        bool in_use_known = (in.flags & CHIP_LINK_FLAG_HAS_SPEAKER) && in.have_current;
+        for (uint32_t i = 0; i < CHIP_LINK_KNOWN_MAX; i++) {
+            lv_obj_t *row = s_spk_dev_rows[i];
+            if (i >= s_spk_dev_n) {
+                lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+                continue;
+            }
+            lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+            spk_name_text(&s_spk_dev[i], name, sizeof name);
+            lv_label_set_text(lv_obj_get_child(row, 0), name);
+            const char *state = "";
+            if (s_spk_pick_ms) {
+                state = spk_same(&s_spk_dev[i], &s_spk_pick) ? "Connecting..." : "";
+            } else if (in_use_known && spk_same(&s_spk_dev[i], &in.current)) {
+                state = spk_state_text(&in);
+            }
+            lv_obj_t *st = lv_obj_get_child(row, 1);
+            lv_label_set_text(st, state);
+            lv_obj_set_style_text_color(st, strcmp(state, "Playing") == 0 ? COL_SETTINGS : COL_DIM, 0);
+        }
+    }
+    if (!s_spk_scan_view) {
+        return;
+    }
+    bool done;
+    uint32_t n = esp32_link_scan_results(s_spk_found, CHIP_LINK_SCAN_MAX, &done);
+    for (uint32_t i = 0; i < CHIP_LINK_SCAN_MAX; i++) {
+        if (i < n) {
+            spk_name_text(&s_spk_found[i], name, sizeof name);
+            lv_label_set_text(lv_obj_get_child(s_spk_rows[i], 0), name);
+        }
+        spk_show(s_spk_rows[i], i < n);
+    }
+    s_spk_found_n = n;
+    spk_show(s_spk_again, done);
+    lv_label_set_text(s_spk_hdr, !done ? "Searching..." : n ? "Tap a device" : "None found");
+}
+
+static void spk_close(const char *why)
+{
+    if (!s_spk_open) {
+        return;
+    }
+    s_spk_open = false;
+    slide(s_spk, false);
+    ESP_LOGI(TAG, "audio output page closed (%s)", why);
+}
+
+static void spk_open(void)
+{
+    spk_show_view(false);
+    lv_obj_scroll_to_y(s_spk_devs, 0, LV_ANIM_OFF);
+    swipe_back_init(&s_swipe);
+    spk_refresh();
+    lv_obj_set_x(s_spk, 0);
+    lv_obj_clear_flag(s_spk, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_spk);
+    slide(s_spk, true);
+    s_spk_open = true;
+    ESP_LOGI(TAG, "audio output page open");
+}
+
+// Back one level: search view -> main view -> closed.
+static void spk_back(const char *how)
+{
+    if (s_spk_scan_view) {
+        spk_show_view(false);
+        spk_refresh();
+        ESP_LOGI(TAG, "audio output: back to the main view (%s)", how);
+    } else {
+        spk_close(how);
+    }
+}
+
+// Buttons and rows act on a tap (LVGL sends no click after a drag that scrolled, or once a swipe took the touch).
+static bool spk_tapped(lv_event_t *e)
+{
+    return lv_event_get_code(e) == LV_EVENT_CLICKED && s_spk_open;
+}
+
+static void spk_back_event(lv_event_t *e)
+{
+    if (spk_tapped(e)) {
+        spk_back("button");
+    }
+}
+
+static void spk_seg_event(lv_event_t *e)
+{
+    if (!spk_tapped(e)) {
+        return;
+    }
+    esp32_speaker_info_t in;
+    esp32_link_speaker_info(&in);
+    bool bt = lv_event_get_user_data(e) != NULL;
+    if (!in.link_up || bt == spk_bt_shown(&in)) {
+        return;
+    }
+    esp32_link_speaker_set_on(bt);
+    s_spk_on_wanted = bt;
+    s_spk_on_ms = lv_tick_get();
+    s_spk_knob_row = 0;
+    lv_obj_scroll_to_y(s_spk_devs, 0, LV_ANIM_OFF);
+    spk_refresh();
+    ESP_LOGI(TAG, "audio output: %s", bt ? "Bluetooth" : "jack");
+}
+
+static void spk_pick(const chip_link_device_t *d, const char *from)
+{
+    esp32_link_choose(d);
+    s_spk_pick = *d;
+    s_spk_pick_ms = lv_tick_get();
+    s_spk_on_wanted = 1;
+    s_spk_on_ms = lv_tick_get();
+    ESP_LOGI(TAG, "audio output: \"%s\" (%s)", d->name, from);
+}
+
+static void spk_dev_event(lv_event_t *e)
+{
+    if (!spk_tapped(e)) {
+        return;
+    }
+    uint32_t i = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+    if (i < s_spk_dev_n) {
+        spk_pick(&s_spk_dev[i], "remembered");
+        spk_refresh();
+    }
+}
+
+static void spk_search(const char *why)
+{
+    esp32_link_scan();
+    spk_show_view(true);
+    spk_refresh();
+    ESP_LOGI(TAG, "audio output: searching (%s)", why);
+}
+
+static void spk_add_event(lv_event_t *e)
+{
+    if (spk_tapped(e)) {
+        spk_search("add device");
+    }
+}
+
+static void spk_again_event(lv_event_t *e)
+{
+    if (spk_tapped(e)) {
+        spk_search("search again");
+    }
+}
+
+static void spk_row_event(lv_event_t *e)
+{
+    if (!spk_tapped(e)) {
+        return;
+    }
+    uint32_t i = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+    if (i < s_spk_found_n) {
+        spk_pick(&s_spk_found[i], "found");
+        spk_show_view(false);
+        lv_obj_scroll_to_y(s_spk_devs, 0, LV_ANIM_OFF);
+        spk_refresh();
+    }
+}
+
+// Knob: scroll the visible list one row per click.
+static void spk_knob(int32_t delta)
+{
+    lv_obj_t *list = s_spk_scan_view ? s_spk_results : s_spk_devs;
+    if (lv_obj_has_flag(list, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    int32_t max_rows = (lv_obj_get_scroll_y(list) + lv_obj_get_scroll_bottom(list)) / SPK_PITCH;
+    int32_t row = s_spk_knob_row + delta;
+    s_spk_knob_row = row < 0 ? 0 : row > max_rows ? max_rows : row;
+    lv_obj_scroll_to_y(list, s_spk_knob_row * SPK_PITCH, LV_ANIM_ON);
+}
+
+// ---- swipe right to go back: the view being left follows the finger ----
+static void spk_swipe_done(lv_anim_t *a)
+{
+    lv_obj_t *layer = (lv_obj_t *)a->var;
+    if (layer == s_spk) {          // closed: reset it for next time
+        lv_obj_add_flag(s_spk, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_x(s_spk, 0);
+    } else if (s_spk_scan_view) {  // the search view sprang back: hide the main view behind it again
+        lv_obj_add_flag(s_spk_main, LV_OBJ_FLAG_HIDDEN);
+    } else {                       // the search view went: reset it
+        lv_obj_add_flag(s_spk_scan, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_x(s_spk_scan, 0);
+    }
+}
+
+static void spk_swipe_anim(lv_obj_t *layer, lv_coord_t to)
+{
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, layer);
+    lv_anim_set_time(&a, 180);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, anim_x_cb);
+    lv_anim_set_values(&a, lv_obj_get_x_aligned(layer), to);
+    lv_anim_set_ready_cb(&a, spk_swipe_done);
+    lv_anim_start(&a);
+}
+
+static void spk_swipe_poll(uint32_t now)
+{
+    lv_indev_t *indev = lv_indev_get_next(NULL);   // the touch panel (the knob is not an LVGL input)
+    if (!indev) {
+        return;
+    }
+    bool pressed = indev->proc.state == LV_INDEV_STATE_PRESSED;
+    lv_point_t p = indev->proc.types.pointer.act_point;
+    switch (swipe_back_update(&s_swipe, pressed, p.x, p.y, now)) {
+    case SWIPE_BACK_STARTED:
+        lv_indev_wait_release(indev);   // this touch is a swipe now: no tap, no scroll
+        s_swipe_layer = s_spk_scan_view ? s_spk_scan : s_spk;
+        lv_anim_del(s_swipe_layer, NULL);
+        lv_obj_set_style_opa(s_swipe_layer, LV_OPA_COVER, 0);
+        if (s_spk_scan_view) {
+            lv_obj_clear_flag(s_spk_main, LV_OBJ_FLAG_HIDDEN);   // what Back goes to shows underneath
+        }
+        lv_obj_set_x(s_swipe_layer, (lv_coord_t)s_swipe.offset);
+        break;
+    case SWIPE_BACK_DRAGGING:
+        lv_obj_set_x(s_swipe_layer, (lv_coord_t)s_swipe.offset);
+        break;
+    case SWIPE_BACK_GO:
+        if (s_swipe_layer == s_spk) {
+            s_spk_open = false;
+            ESP_LOGI(TAG, "audio output page closed (swipe)");
+        } else {
+            s_spk_scan_view = false;
+            s_spk_knob_row = 0;
+            spk_refresh();
+            ESP_LOGI(TAG, "audio output: back to the main view (swipe)");
+        }
+        spk_swipe_anim(s_swipe_layer, BSP_LCD_H_RES);
+        break;
+    case SWIPE_BACK_CANCEL:
+        spk_swipe_anim(s_swipe_layer, 0);
+        break;
+    case SWIPE_BACK_IDLE:
+        break;
+    }
+}
+
+// ---- building ----
+// A rounded, tappable box (outline grey; filled = solid settings blue).
+static lv_obj_t *spk_box(lv_obj_t *parent, lv_coord_t w, lv_coord_t h, bool filled, lv_event_cb_t cb, void *arg)
+{
+    lv_obj_t *b = lv_obj_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, w, h);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_radius(b, h / 2, 0);
+    lv_obj_set_style_bg_color(b, filled ? COL_SETTINGS : COL_RING_BG, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_opa(b, LV_OPA_50, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, arg);
+    return b;
+}
+
+static lv_obj_t *spk_box_label(lv_obj_t *box, const char *text, lv_color_t c)
+{
+    lv_obj_t *l = lv_label_create(box);
+    lv_obj_set_style_text_font(l, UI_FONT_TEXT, 0);
+    lv_obj_set_style_text_color(l, c, 0);
+    lv_obj_set_width(l, lv_obj_get_style_width(box, 0) - 32);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(l, text);
+    lv_obj_center(l);
+    return l;
+}
+
+// Full-screen black view inside the page (opaque: the search view covers the main view while it is dragged).
+static lv_obj_t *spk_view(void)
+{
+    lv_obj_t *v = plain(s_spk);
+    lv_obj_set_size(v, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_center(v);
+    lv_obj_set_style_radius(v, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(v, COL_BG, 0);
+    lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
+    return v;
+}
+
+// A vertically scrolling column of rows (the knob scrolls it too). Rows scroll up out of the narrow bottom.
+static lv_obj_t *spk_list(lv_obj_t *view, lv_coord_t y, lv_coord_t h)
+{
+    lv_obj_t *l = lv_obj_create(view);
+    lv_obj_remove_style_all(l);
+    lv_obj_set_size(l, SPK_ROW_W + 4, h);
+    lv_obj_align(l, LV_ALIGN_CENTER, 0, y);
+    lv_obj_set_flex_flow(l, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(l, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(l, SPK_PITCH - SPK_ROW_H, 0);
+    lv_obj_set_style_pad_bottom(l, 60, 0);   // the last row can scroll up into the wide part
+    lv_obj_set_scroll_dir(l, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(l, LV_SCROLLBAR_MODE_OFF);
+    return l;
+}
+
+// An outlined row in the settings blue ("+ Add device", "Search again").
+static lv_obj_t *spk_action_row(lv_obj_t *list, const char *text, lv_event_cb_t cb)
+{
+    lv_obj_t *r = spk_box(list, SPK_ROW_W, SPK_ROW_H, false, cb, NULL);
+    lv_obj_set_style_bg_opa(r, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(r, 2, 0);
+    lv_obj_set_style_border_color(r, COL_SETTINGS, 0);
+    lv_obj_set_style_border_opa(r, LV_OPA_COVER, 0);
+    spk_box_label(r, text, COL_SETTINGS);
+    return r;
+}
+
+// "< Back": the chevron is drawn (the generated text font has no arrow symbol, tools/gen_fonts.sh).
+static const lv_point_t k_chevron[] = {{8, 0}, {0, 8}, {8, 16}};
+
+static void spk_back_button(lv_obj_t *view)
+{
+    lv_obj_t *b = spk_box(view, 136, 52, false, spk_back_event, NULL);   // top: the circle is ~200 px wide here
+    lv_obj_align(b, LV_ALIGN_CENTER, 0, -128);
+    lv_obj_t *l = lv_label_create(b);
+    lv_obj_set_style_text_font(l, UI_FONT_TEXT, 0);
+    lv_obj_set_style_text_color(l, COL_TEXT, 0);
+    lv_label_set_text(l, "Back");
+    lv_obj_align(l, LV_ALIGN_CENTER, 10, 0);
+    line(b, k_chevron, 3, 3, COL_TEXT, LV_ALIGN_CENTER, -30, 0);
+}
+
+// Arrow near the edge at JACK_ANGLE_DEG, pointing outwards at the jack (points in view coordinates).
+static lv_point_t k_jack_shaft[2], k_jack_head[3];
+
+static void spk_jack_arrow(lv_obj_t *parent)
+{
+    double a = JACK_ANGLE_DEG * M_PI / 180.0, ux = sin(a), uy = -cos(a);   // outward unit vector (y down)
+    const double cx = BSP_LCD_H_RES / 2.0, cy = BSP_LCD_V_RES / 2.0, r0 = 108, r1 = 152, head = 18, spread = 0.6;
+    lv_coord_t tx = (lv_coord_t)(cx + ux * r1), ty = (lv_coord_t)(cy + uy * r1);
+    k_jack_shaft[0] = (lv_point_t){(lv_coord_t)(cx + ux * r0), (lv_coord_t)(cy + uy * r0)};
+    k_jack_shaft[1] = (lv_point_t){tx, ty};
+    for (int s = 0; s < 2; s++) {   // the two sides of the head, swept back from the tip
+        double b = a + M_PI + (s ? spread : -spread);
+        k_jack_head[s ? 2 : 0] = (lv_point_t){(lv_coord_t)(tx + sin(b) * head), (lv_coord_t)(ty - cos(b) * head)};
+    }
+    k_jack_head[1] = (lv_point_t){tx, ty};
+    line(parent, k_jack_shaft, 2, 5, COL_SETTINGS, LV_ALIGN_TOP_LEFT, 0, 0);
+    line(parent, k_jack_head, 3, 5, COL_SETTINGS, LV_ALIGN_TOP_LEFT, 0, 0);
+}
+
+static lv_obj_t *spk_dev_row(lv_obj_t *list, uint32_t i)
+{
+    lv_obj_t *r = spk_box(list, SPK_ROW_W, SPK_ROW_H, false, spk_dev_event, (void *)(uintptr_t)i);
+    lv_obj_t *name = lv_label_create(r);   // child 0
+    lv_obj_set_style_text_font(name, UI_FONT_TEXT, 0);
+    lv_obj_set_style_text_color(name, COL_TEXT, 0);
+    lv_obj_set_width(name, 130);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+    lv_label_set_text(name, "");
+    lv_obj_align(name, LV_ALIGN_LEFT_MID, 22, 0);
+    lv_obj_t *st = lv_label_create(r);     // child 1
+    lv_obj_set_style_text_font(st, UI_FONT_SMALL, 0);
+    lv_obj_set_style_text_color(st, COL_DIM, 0);
+    lv_label_set_text(st, "");
+    lv_obj_align(st, LV_ALIGN_RIGHT_MID, -20, 0);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
+    return r;
+}
+
+static void spk_build(void)
+{
+    s_spk = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(s_spk);
+    lv_obj_set_size(s_spk, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_clear_flag(s_spk, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Main view: Back / [ Jack | Bluetooth ] / jack line + arrow, or the devices and "+ Add device"
+    s_spk_main = spk_view();
+    spk_back_button(s_spk_main);
+    lv_obj_t *seg = plain(s_spk_main);
+    lv_obj_set_size(seg, 284, 60);
+    lv_obj_align(seg, LV_ALIGN_CENTER, 0, -58);
+    lv_obj_set_style_radius(seg, 30, 0);
+    lv_obj_set_style_bg_color(seg, COL_RING_BG, 0);
+    lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *half = spk_box(seg, 138, 52, true, spk_seg_event, (void *)(uintptr_t)i);
+        lv_obj_align(half, i ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID, i ? -4 : 4, 0);
+        spk_box_label(half, i ? "Bluetooth" : "Jack", COL_TEXT);
+        s_spk_seg[i] = half;
+    }
+    s_spk_note = label(s_spk_main, UI_FONT_SMALL, COL_DIM, 20);
+    lv_label_set_text(s_spk_note, "Bluetooth not available");
+
+    s_spk_jack = plain(s_spk_main);
+    lv_obj_set_size(s_spk_jack, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_center(s_spk_jack);
+    lv_label_set_text(label(s_spk_jack, UI_FONT_TEXT, COL_TEXT, 8), "Headphone jack");
+    lv_label_set_text(label(s_spk_jack, UI_FONT_SMALL, COL_DIM, 36), "plug in at the arrow");
+    spk_jack_arrow(s_spk_jack);
+
+    s_spk_devs = spk_list(s_spk_main, 76, 176);   // -12..164
+    for (uint32_t i = 0; i < CHIP_LINK_KNOWN_MAX; i++) {
+        s_spk_dev_rows[i] = spk_dev_row(s_spk_devs, i);
+    }
+    spk_action_row(s_spk_devs, "+  Add device", spk_add_event);
+
+    // Search view: Back / heading / hint / devices found, then "Search again"
+    s_spk_scan = spk_view();
+    spk_back_button(s_spk_scan);
+    s_spk_hdr = label(s_spk_scan, UI_FONT_TEXT, COL_TEXT, -76);
+    lv_label_set_text(label(s_spk_scan, UI_FONT_SMALL, COL_HINT, -50), "Put the device in pairing mode");
+    s_spk_results = spk_list(s_spk_scan, 72, 190);   // -23..167
+    for (uint32_t i = 0; i < CHIP_LINK_SCAN_MAX; i++) {
+        lv_obj_t *r = spk_box(s_spk_results, SPK_ROW_W, SPK_ROW_H, false, spk_row_event, (void *)(uintptr_t)i);
+        spk_box_label(r, "", COL_TEXT);
+        lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
+        s_spk_rows[i] = r;
+    }
+    s_spk_again = spk_action_row(s_spk_results, "Search again", spk_again_event);
+
+    spk_show_view(false);
+    lv_obj_add_flag(s_spk, LV_OBJ_FLAG_HIDDEN);
+}
+
 // ---- tune list ----------------------------------------------------------------------------------------------
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
-// or turn the knob to move; the ring shows where you are in the list, in the page's colour. The last page opens
-// the guide.
+// or turn the knob to move; the ring shows where you are in the list (amber on tunes, blue on settings). After the
+// tunes, the settings pages: Audio output, then the guide.
 static void list_restyle(void)
 {
     int32_t y = lv_obj_get_scroll_y(s_col), page = (y + PAGE_H / 2) / PAGE_H;
@@ -279,6 +842,7 @@ static void list_restyle(void)
     int32_t start = total > 0 ? y * (360 - span) / total : 0;
     start = start < 0 ? 0 : start > 360 - span ? 360 - span : start;
     lv_arc_set_angles(s_list_arc, (uint16_t)start, (uint16_t)(start + span));
+    lv_obj_set_style_arc_color(s_list_arc, page >= s_tune_rows ? COL_SETTINGS : COL_ACCENT, LV_PART_INDICATOR);
 }
 
 static int32_t list_row_at_scroll(void)
@@ -323,17 +887,24 @@ static lv_obj_t *list_page(uint16_t i)
     lv_obj_clear_flag(page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_user_data(page, (void *)(uintptr_t)i);
     lv_obj_add_event_cb(page, row_event, LV_EVENT_ALL, NULL);
-    if (i >= s_tune_rows) {   // the guide: a ring with a "?" where a tune's icon goes
+    if (i == s_tune_rows) {   // Audio output: a speaker symbol where a tune's icon goes
+        lv_label_set_text(label(page, &lv_font_montserrat_48, COL_SETTINGS, ICON_Y), LV_SYMBOL_VOLUME_MAX);
+        lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "Audio output");
+        lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, SUB_Y);
+        lv_obj_set_user_data(sub, (void *)2);   // marks the line list_open rewrites (where the sound goes)
+        return page;
+    }
+    if (i > s_tune_rows) {   // the guide: a ring with a "?" where a tune's icon goes
         lv_obj_t *help = plain(page);
         lv_obj_set_size(help, 50, 50);
         lv_obj_align(help, LV_ALIGN_CENTER, 0, ICON_Y);
         lv_obj_set_style_radius(help, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_border_width(help, 3, 0);
-        lv_obj_set_style_border_color(help, COL_ACCENT, 0);
+        lv_obj_set_style_border_color(help, COL_SETTINGS, 0);
         lv_obj_set_style_border_opa(help, LV_OPA_COVER, 0);
         lv_obj_t *q = lv_label_create(help);
         lv_obj_set_style_text_font(q, UI_FONT_TEXT, 0);
-        lv_obj_set_style_text_color(q, COL_ACCENT, 0);
+        lv_obj_set_style_text_color(q, COL_SETTINGS, 0);
         lv_label_set_text(q, "?");
         lv_obj_center(q);
         lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "How to use");
@@ -363,7 +934,7 @@ static lv_obj_t *list_page(uint16_t i)
 
 static bool list_build(uint16_t tunes)
 {
-    s_rows = calloc((size_t)tunes + 1u, sizeof(*s_rows));
+    s_rows = calloc((size_t)tunes + 2u, sizeof(*s_rows));
     s_briefs = heap_caps_calloc(tunes, sizeof(*s_briefs), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_rows || !s_briefs) {
         free(s_rows);
@@ -373,7 +944,7 @@ static bool list_build(uint16_t tunes)
         return false;
     }
     s_tune_rows = tunes;
-    s_row_count = (uint16_t)(tunes + 1u);
+    s_row_count = (uint16_t)(tunes + 2u);   // + Audio output + guide
     for (uint16_t i = 0; i < tunes; i++) {   // cache: tune_index_get walks the index from the start each time
         if (!player_tune_brief(i, &s_briefs[i])) {
             strlcpy(s_briefs[i].title, "?", sizeof(s_briefs[i].title));
@@ -414,6 +985,29 @@ static void list_mark_playing(uint16_t playing)
     }
 }
 
+// Audio output's sub line in the list: "Headphone jack", "J33 · Playing", ...
+static void list_mark_speaker(void)
+{
+    lv_obj_t *page = s_rows[s_tune_rows];
+    for (uint32_t k = 0; k < lv_obj_get_child_cnt(page); k++) {
+        lv_obj_t *ch = lv_obj_get_child(page, (int32_t)k);
+        if (lv_obj_get_user_data(ch) != (void *)2) {
+            continue;
+        }
+        esp32_speaker_info_t in;
+        esp32_link_speaker_info(&in);
+        if (!in.link_up || !(in.flags & CHIP_LINK_FLAG_ON)) {
+            lv_label_set_text(ch, "Headphone jack");
+        } else if ((in.flags & CHIP_LINK_FLAG_HAS_SPEAKER) && in.have_current) {
+            char name[CHIP_LINK_NAME_MAX + 24];
+            spk_name_text(&in.current, name, sizeof name);
+            lv_label_set_text_fmt(ch, "%s" SEP "%s", name, spk_state_text(&in));
+        } else {
+            lv_label_set_text(ch, "Bluetooth" SEP "no device");
+        }
+    }
+}
+
 static void list_open(void)
 {
     player_status_t st;
@@ -425,6 +1019,7 @@ static void list_open(void)
     s_list_knob_target = false;
     s_spot_row = -1;
     list_mark_playing(st.tune);
+    list_mark_speaker();
     lv_obj_clear_flag(s_list, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(s_list);
     lv_obj_scroll_to_y(s_col, s_list_sel * PAGE_H, LV_ANIM_OFF);
@@ -457,7 +1052,12 @@ static void row_event(lv_event_t *e)
             return;
         }
         uint16_t i = (uint16_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target(e));
-        if (i >= s_tune_rows) {
+        if (i == s_tune_rows) {
+            list_close("audio output chosen", false);
+            spk_open();
+            return;
+        }
+        if (i > s_tune_rows) {
             list_close("guide chosen", false);
             guide_open("from the list");
             return;
@@ -635,7 +1235,7 @@ static void title_check_fit(uint16_t tunes)
 static void screen_event(lv_event_t *e)
 {
     // Only touches on the main screen itself: not ones bubbling up from the list, the scale or a button.
-    if (s_list_open || s_guide_open || lv_event_get_target(e) != s_scr) {
+    if (s_list_open || s_guide_open || s_spk_open || lv_event_get_target(e) != s_scr) {
         return;
     }
     switch (lv_event_get_code(e)) {
@@ -665,7 +1265,7 @@ static void screen_event(lv_event_t *e)
 
 static void list_button_event(lv_event_t *e)
 {
-    if (lv_event_get_code(e) == LV_EVENT_CLICKED && !s_list_open && !s_guide_open) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED && !s_list_open && !s_guide_open && !s_spk_open) {
         list_open();
     }
 }
@@ -679,7 +1279,12 @@ static void controls_poll(lv_timer_t *t)
     if (tap_detector_poll(&s_taps, now) == TAP_SINGLE) {
         player_task_tap();
     }
-    if (s_guide_open) {
+    if (s_spk_open) {
+        spk_swipe_poll(now);
+        if (delta) {
+            spk_knob(delta);
+        }
+    } else if (s_guide_open) {
         // knob does nothing while the guide is up
     } else if (s_list_open) {
         if (delta) {
@@ -825,6 +1430,10 @@ static void ui_refresh(lv_timer_t *t)
     }
     s_shown = st;
     first = false;
+
+    if (s_spk_open) {
+        spk_refresh();
+    }
 
     static uint32_t battery_ms;
     static bool battery_once;
@@ -991,17 +1600,20 @@ void ui_start(int32_t volume)
     s_time = label(s_scr, UI_FONT_TIME, COL_TEXT, TIME_Y);
     s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, SUB_Y);
 
-    // Tune list button at the bottom: three thin lines, no background; dims while pressed.
+    // Tune list button at the bottom: three lines, no background; dims while pressed. Touch area 104 x 60 (was
+    // 64 x 48: too small, user 2026-11-26), 88..148 from the centre: below the speed name (SUB_Y), and only its
+    // corners reach the ring's touch band (TL_TOUCH_IN 146), so taps on the bottom of the ring still choose a speed.
     s_list_btn = lv_obj_create(s_scr);
     lv_obj_remove_style_all(s_list_btn);
-    lv_obj_set_size(s_list_btn, 64, 48);
-    lv_obj_align(s_list_btn, LV_ALIGN_CENTER, 0, 126);
+    lv_obj_set_size(s_list_btn, 104, 60);
+    lv_obj_align(s_list_btn, LV_ALIGN_CENTER, 0, 118);
     lv_obj_clear_flag(s_list_btn, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_opa(s_list_btn, LV_OPA_40, LV_STATE_PRESSED);
-    list_icon(s_list_btn, COL_DIM, LV_ALIGN_CENTER, 0, 0);
+    list_icon(s_list_btn, COL_DIM, LV_ALIGN_CENTER, 0, 0, true);
     lv_obj_add_event_cb(s_list_btn, list_button_event, LV_EVENT_CLICKED, NULL);
 
     build_list();
+    spk_build();
     guide_build();
     if (!guide_seen) {
         lv_obj_clear_flag(s_guide, LV_OBJ_FLAG_HIDDEN);   // first start: no slide, it's the first thing drawn

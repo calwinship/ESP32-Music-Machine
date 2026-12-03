@@ -5,6 +5,8 @@
 // was reset or reflashed) it goes back to the boot rate and starts over.
 // Audio (player task only, through audio_out.c): esp32_link_audio_write numbers every sample and sends 'A' frames
 // while chip_link_audio_room allows, waiting for status frames otherwise.
+// Speaker page (UI task): requests (on/off, scan, choose) are only recorded here; the link task sends them, so only
+// two tasks ever send (link task: s_txbuf, player task: s_audio_frame). Replies ('i', 'd', 'n') land in s_spk.
 #include "esp32_link.h"
 
 #include <string.h>
@@ -47,6 +49,20 @@ static bool s_up;                   // handshake done, link at the run rate
 static uint32_t s_underruns;        // ESP32 underruns, summed over ESP32 restarts (monotonic)
 static uint32_t s_underruns_last;   // last raw value from the ESP32
 static SemaphoreHandle_t s_status_sem;
+
+// Speaker page state (link task writes, UI reads; requests the other way), under s_lock.
+static struct {
+    chip_link_device_t current;   // 'i': the chosen speaker (name "" and addr 0 if none)
+    bool have_current;
+    chip_link_device_t known[CHIP_LINK_KNOWN_MAX];   // 'k': remembered devices, newest first
+    uint32_t known_n;
+    chip_link_device_t found[CHIP_LINK_SCAN_MAX];
+    uint32_t found_n;
+    bool scan_done;
+    int req_on;                   // -1 none, else 0/1
+    bool req_scan, req_query, req_choose;
+    chip_link_device_t choose;    // with req_choose
+} s_spk = {.req_on = -1};
 
 // ---- audio writer state (player task only) --------------------------------------------------------------------
 static uint32_t s_sent;   // index of the next sample we send
@@ -202,22 +218,84 @@ static void on_status(const chip_link_status_t *st)
     }
 }
 
+static void on_device(const link_frame_t *f)
+{
+    chip_link_device_t d;
+    if (!chip_link_device_unpack(f->payload, f->len, &d)) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_lock);
+    if (f->type == 'i') {
+        s_spk.current = d;
+        s_spk.have_current = true;
+    } else if (s_spk.found_n < CHIP_LINK_SCAN_MAX) {
+        s_spk.found[s_spk.found_n++] = d;
+    }
+    taskEXIT_CRITICAL(&s_lock);
+    if (f->type == 'i') {
+        ESP_LOGI(TAG, "speaker chosen: \"%s\"", d.name);
+    } else {
+        ESP_LOGI(TAG, "scan: \"%s\" (rssi %d)", d.name, d.rssi);
+    }
+}
+
+// Sends what the speaker page asked for (from this task: see the top of the file).
+static void send_requests(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    int on = s_spk.req_on;
+    bool scan = s_spk.req_scan, query = s_spk.req_query, choose = s_spk.req_choose;
+    chip_link_device_t pick = s_spk.choose;
+    s_spk.req_on = -1;
+    s_spk.req_scan = s_spk.req_query = s_spk.req_choose = false;
+    taskEXIT_CRITICAL(&s_lock);
+    if (on >= 0) {
+        send_u32('O', (uint32_t)on);
+    }
+    if (scan) {
+        send('S', NULL, 0);
+    }
+    if (choose) {
+        uint8_t p[7 + CHIP_LINK_NAME_MAX];
+        send('C', p, (uint32_t)chip_link_device_pack(&pick, p));
+    }
+    if (query) {
+        send('Q', NULL, 0);
+    }
+}
+
 // Reads frames until the link goes quiet.
 static void run(void)
 {
     int64_t last_rx = esp_timer_get_time(), last_ping = 0;
+    send('Q', NULL, 0);   // which speaker is chosen
     for (;;) {
         int64_t now = esp_timer_get_time();
         if (now - last_ping >= (int64_t)CHIP_LINK_KEEPALIVE_MS * 1000) {
             send('P', NULL, 0);
             last_ping = now;
         }
+        send_requests();
         link_frame_t f;
         if (wait_frame(&f, CHIP_LINK_STATUS_MS)) {
             last_rx = esp_timer_get_time();
             chip_link_status_t st;
             if (f.type == 's' && chip_link_status_unpack(f.payload, f.len, &st)) {
                 on_status(&st);
+            } else if (f.type == 'i' || f.type == 'd') {
+                on_device(&f);
+            } else if (f.type == 'k') {
+                chip_link_device_t known[CHIP_LINK_KNOWN_MAX];
+                uint32_t n = chip_link_known_unpack(f.payload, f.len, known, CHIP_LINK_KNOWN_MAX);
+                taskENTER_CRITICAL(&s_lock);
+                memcpy(s_spk.known, known, sizeof known);
+                s_spk.known_n = n;
+                taskEXIT_CRITICAL(&s_lock);
+            } else if (f.type == 'n') {
+                taskENTER_CRITICAL(&s_lock);
+                s_spk.scan_done = true;
+                taskEXIT_CRITICAL(&s_lock);
+                ESP_LOGI(TAG, "scan done: %u found", (unsigned)(f.len >= 4 ? link_get_u32(f.payload) : 0));
             }
         } else if (esp_timer_get_time() - last_rx > (int64_t)LINK_LOST_MS * 1000) {
             return;
@@ -349,4 +427,61 @@ uint32_t esp32_link_underruns(void)
     uint32_t n = s_underruns;
     taskEXIT_CRITICAL(&s_lock);
     return n;
+}
+
+// ---- speaker page (UI task) -----------------------------------------------------------------------------------
+void esp32_link_speaker_info(esp32_speaker_info_t *out)
+{
+    taskENTER_CRITICAL(&s_lock);
+    out->link_up = s_up && esp_timer_get_time() - s_st_us < (int64_t)STATUS_MAX_MS * 1000;
+    out->flags = s_st.flags;
+    out->speaker = s_st.speaker;
+    out->have_current = s_spk.have_current;
+    out->current = s_spk.current;
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+void esp32_link_speaker_set_on(bool on)
+{
+    taskENTER_CRITICAL(&s_lock);
+    s_spk.req_on = on;
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+void esp32_link_scan(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    s_spk.found_n = 0;
+    s_spk.scan_done = false;
+    s_spk.req_scan = true;
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+uint32_t esp32_link_scan_results(chip_link_device_t *out, uint32_t max, bool *done)
+{
+    taskENTER_CRITICAL(&s_lock);
+    uint32_t n = s_spk.found_n < max ? s_spk.found_n : max;
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] = s_spk.found[i];
+    }
+    *done = s_spk.scan_done;
+    taskEXIT_CRITICAL(&s_lock);
+    return n;
+}
+
+uint32_t esp32_link_known(chip_link_device_t *out)
+{
+    taskENTER_CRITICAL(&s_lock);
+    memcpy(out, s_spk.known, sizeof s_spk.known);
+    uint32_t n = s_spk.known_n;
+    taskEXIT_CRITICAL(&s_lock);
+    return n;
+}
+
+void esp32_link_choose(const chip_link_device_t *d)
+{
+    taskENTER_CRITICAL(&s_lock);
+    s_spk.choose = *d;
+    s_spk.req_choose = true;
+    taskEXIT_CRITICAL(&s_lock);
 }

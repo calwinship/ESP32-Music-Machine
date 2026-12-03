@@ -1,5 +1,6 @@
 // UART link to the S3 (logic/chip_link.h): ping, echo, baud change, stats; audio ('A', 'F', 'D') into the Bluetooth
-// buffer (bt_source.c), and a status frame every CHIP_LINK_STATUS_MS. Falls back to the boot rate after
+// buffer (bt_source.c); speaker commands ('O', 'S', 'C', 'Q') to bt_source ('Q': 'i' + 'k' back); a status frame every CHIP_LINK_STATUS_MS.
+// Frames are sent by this task and by the bt task (scan results, speaker info): send() holds s_tx_lock. Falls back to the boot rate after
 // CHIP_LINK_FALLBACK_MS without a good frame at another rate. Runs in its own task.
 #include <string.h>
 
@@ -8,6 +9,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "logic/chip_link.h"
 #include "logic/link.h"
@@ -27,6 +29,7 @@ static uint32_t s_baud = CHIP_LINK_BAUD_BOOT;
 static uint32_t s_good, s_overflows, s_errors;
 static uint8_t s_rxbuf[LINK_OVERHEAD + CHIP_LINK_MAX_PAYLOAD];
 static uint8_t s_txbuf[LINK_OVERHEAD + CHIP_LINK_MAX_PAYLOAD];
+static SemaphoreHandle_t s_tx_lock;
 static link_rx_t s_rx;
 
 static void uart_start(void)
@@ -95,10 +98,36 @@ static int read_some(uint8_t *buf, size_t len, int timeout_ms)
 
 static void send(uint8_t type, const void *payload, uint32_t len)
 {
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
     size_t n = link_encode(type, payload, len, s_txbuf, sizeof s_txbuf);
     if (n) {
         uart_write_bytes(PORT, s_txbuf, n);
     }
+    xSemaphoreGive(s_tx_lock);
+}
+
+void link_send_device(uint8_t type, const chip_link_device_t *d)
+{
+    uint8_t p[7 + CHIP_LINK_NAME_MAX];
+    send(type, p, (uint32_t)chip_link_device_pack(d, p));
+}
+
+void link_send_info(void)
+{
+    chip_link_device_t d;
+    bt_info(&d);
+    link_send_device('i', &d);
+    chip_link_device_t known[CHIP_LINK_KNOWN_MAX];
+    uint32_t n = bt_known(known);
+    uint8_t p[CHIP_LINK_KNOWN_BYTES];
+    send('k', p, (uint32_t)chip_link_known_pack(known, n, p));
+}
+
+void link_send_scan_done(uint32_t count)
+{
+    uint8_t p[4];
+    link_put_u32(p, count);
+    send('n', p, 4);
 }
 
 static void send_words(uint8_t type, const uint32_t *w, size_t count)
@@ -136,6 +165,24 @@ static void handle(const link_frame_t *f)
         break;
     case 'D':
         bt_audio_drain();
+        break;
+    case 'O':
+        if (f->len >= 4) {
+            bt_cmd_on(link_get_u32(f->payload) != 0);
+        }
+        break;
+    case 'S':
+        bt_cmd_scan();
+        break;
+    case 'C': {
+        chip_link_device_t d = {0};
+        if (chip_link_device_unpack(f->payload, f->len, &d)) {
+            bt_cmd_choose(&d);
+        }
+        break;
+    }
+    case 'Q':
+        link_send_info();
         break;
     case 'R':
         if (f->len >= 4) {
@@ -205,6 +252,7 @@ static void link_task(void *arg)
 
 void link_start(void)
 {
+    s_tx_lock = xSemaphoreCreateMutex();
     uart_start();
     reset_counters();
     ESP_LOGI(TAG, "UART1 TX IO%d RX IO%d at %u baud, version %d", PIN_S3_TX, PIN_S3_RX,

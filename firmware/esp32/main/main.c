@@ -1,7 +1,7 @@
 // ESP32-U4WDH firmware: Bluetooth speaker output for the S3's tune player (work in progress).
 // - Un-mutes the DAC (XSMT high) first thing; the S3's jack audio depends on it.
 // - UART link to the S3 (link.c, logic/chip_link.h).
-// - Bluetooth A2DP source (bt_source.c) to BT_SPEAKER_NAME, playing the audio the S3 sends over the link.
+// - Bluetooth A2DP source (bt_source.c) to the speaker chosen on the S3, playing the audio the S3 sends.
 // Logs: UART0 (CH340, plug flipped) at 115200: ./logs <s> -p <port> --allow-non-espressif --reset classic.
 // Factory firmware backup and restore: docs/backups.md.
 #include "bt_source.h"
