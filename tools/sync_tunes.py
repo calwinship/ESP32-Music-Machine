@@ -22,7 +22,6 @@ Run through ./sync-tunes (IDF Python env). Steps:
 Only the Python standard library is used here, so tests/host/test_sync_tunes.py runs with any python3.
 """
 import argparse
-import colorsys
 import datetime
 import hashlib
 import math
@@ -139,10 +138,22 @@ def load_icons(path=ICONS_FILE):
     return icons
 
 
-def default_colour(tid):
-    """A tune's colour when its file has none: a bright hue picked from its stable ID (so it never changes)."""
-    r, g, b = colorsys.hsv_to_rgb((tid % 360) / 360.0, 0.6, 0.95)
-    return (round(r * 255) << 16) | (round(g * 255) << 8) | round(b * 255)
+# A tune's icon colour when its markers file has no `colour:` line: one of these (user's list, 2026-12-03).
+AUTO_COLOURS = (0xF7857D, 0xEE83AF, 0xD78ADB, 0xB298F9, 0x6BADFF, 0x00C0E1, 0x00C7AE, 0x6EC272)
+
+
+def djb2(data):
+    """Dan Bernstein's string hash (h = h * 33 + byte, 32 bits): simple and stable."""
+    h = 5381
+    for b in data:
+        h = (h * 33 + b) & 0xFFFFFFFF
+    return h
+
+
+def default_colour(title):
+    """A tune's colour when its file has none: picked from AUTO_COLOURS by a hash of its normalised title, so it never
+    changes (and 'Ratlan bog ' and 'ratlan  Bog' get the same one)."""
+    return AUTO_COLOURS[djb2(tune_key(title).encode('utf-8')) % len(AUTO_COLOURS)]
 
 
 @dataclass
@@ -606,7 +617,7 @@ class IndexTune:
     markers_ms: list
     seconds: list            # [(byte offset, frame)] one per second
     icon: int = 0xF001       # FontAwesome codepoint (tools/icons.txt)
-    colour: int = 0xF2A33A   # 0xRRGGBB
+    colour: int = 0x6BADFF   # 0xRRGGBB
     partner_id: int = 0      # tune ID of its partner in a set of two (0 = none; v3)
 
 
@@ -986,7 +997,7 @@ def main(argv=None):
     index = write_index([IndexTune(t.tune_id, t.title, name, rate, CHANNELS, t.stream.total_samples,
                                    len(t.stream.audio), t.stream.delay, MP3_SAMPLES_PER_FRAME, t.markers_ms,
                                    seconds_table(t.stream), icons[t.icon],
-                                   t.colour if t.colour is not None else default_colour(t.tune_id), t.partner_id)
+                                   t.colour if t.colour is not None else default_colour(t.title), t.partner_id)
                       for name, t in files])
     read_index(index)  # self-check
     total_min = sum(t.stream.total_samples for t in tunes) / rate / 60
@@ -1052,7 +1063,7 @@ def main(argv=None):
           f'{rate / 1000:g} kHz)')
     for name, t in files:
         marks = ', '.join(format_time_ms(m) for m in t.markers_ms) or '-'
-        colour = t.colour if t.colour is not None else default_colour(t.tune_id)
+        colour = t.colour if t.colour is not None else default_colour(t.title)
         print(f'  {name}  {t.tune_id:08x}  {format_time_ms(t.stream.total_samples * 1000 // rate):>7}  '
               f'starts: {marks:<22} {t.icon:<9} #{colour:06X}  {t.title}')
     if to_card:

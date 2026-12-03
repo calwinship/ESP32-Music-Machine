@@ -37,12 +37,12 @@ static void test_speed_colours(void)
     CHECK_EQ(speed_rgb(1, 3), SPEED_RGB_MEDIUM);
     CHECK_EQ(speed_rgb(2, 3), SPEED_RGB_FAST);
     CHECK_EQ(speed_rgb(0, 5), SPEED_RGB_SLOW);
-    CHECK_EQ(speed_rgb(2, 5), SPEED_RGB_MEDIUM);   // the middle of an odd count is exactly amber
+    CHECK_EQ(speed_rgb(2, 5), SPEED_RGB_MEDIUM);   // the middle of an odd count is exactly the medium colour
     CHECK_EQ(speed_rgb(4, 5), SPEED_RGB_FAST);
     CHECK_EQ(speed_rgb(9, 3), SPEED_RGB_FAST);     // out of range clamps
-    uint32_t c = speed_rgb(1, 5);                   // half-way teal -> amber
-    CHECK_EQ((c >> 16) & 0xFF, (0x2E + 0xF2 + 1) / 2);
-    CHECK_EQ(c & 0xFF, (0xB6 + 0x3A + 1) / 2);
+    uint32_t c = speed_rgb(1, 5);                   // half-way slow -> medium
+    CHECK_EQ((c >> 16) & 0xFF, (0x4C + 0x5E + 1) / 2);
+    CHECK_EQ(c & 0xFF, (0xFF + 0xC8 + 1) / 2);
     CHECK(speed_rgb(7, 8) != 0 && speed_rgb(7, 8) <= 0xFFFFFF);
 }
 

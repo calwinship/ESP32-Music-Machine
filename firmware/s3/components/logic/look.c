@@ -27,7 +27,7 @@ uint32_t speed_rgb(uint8_t index, uint8_t count)
         index = (uint8_t)(count - 1);
     }
     // Position along slow..fast as a fraction t = index / (count - 1), in units of 1/(2*(count-1)) so the
-    // teal->amber half and the amber->coral half are both exact.
+    // slow->medium half and the medium->fast half are both exact.
     uint32_t den = 2u * (count - 1u), t = 2u * index;
     if (t <= den / 2) {
         return blend(SPEED_RGB_SLOW, SPEED_RGB_MEDIUM, t, den / 2);

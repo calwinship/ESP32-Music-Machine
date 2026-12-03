@@ -66,11 +66,12 @@ static const char *TAG = "ui";
 #define COL_DIM           lv_color_hex(0x8C8C8C)
 #define COL_HINT          lv_color_hex(0x5A5A5A)
 #define COL_RING_BG       lv_color_hex(0x262626)
-#define COL_ACCENT        lv_color_hex(0xF2A33A)   // warm amber
-#define COL_VOLUME        lv_color_hex(0xB388FF)   // violet: the ring while in volume mode
-#define COL_SETTINGS      lv_color_hex(0x5AB0F2)   // sky blue: settings pages (list ring, icons, Audio output page)
+// Palette "Sea glass" (user's choice, 2026-12-03). Text on a button filled with one of these is black (COL_BG).
+#define COL_ACCENT        lv_color_hex(0x5EE6C8)   // mint: list ring on tunes, Set button, guide
+#define COL_VOLUME        lv_color_hex(0xC792FF)   // lilac: "Volume n" while in volume mode
+#define COL_SETTINGS      lv_color_hex(0xA0A8FF)   // periwinkle: menu pages (list ring, icons, Audio output page)
 #define COL_BATT          lv_color_hex(0x6A6A6A)   // battery outline: subtle
-#define COL_LOW           lv_color_hex(0xF2A33A)
+#define COL_LOW           COL_ACCENT               // battery at 20 % or less (was amber)
 #define COL_EMPTY         lv_color_hex(0xFF5A5F)
 
 #if UI_FOLD_ACCENTS
@@ -306,7 +307,7 @@ static void guide_build(void)
 }
 
 // ---- Audio output page ----------------------------------------------------------------------------------------
-// A settings page (blue), opened from the tune list ("Audio output"). Main view, top to bottom: Back; a two-way
+// A settings page (menu colour), opened from the tune list ("Audio output"). Main view, top to bottom: Back; a two-way
 // choice Jack | Bluetooth; then for Jack one line and an arrow at the edge pointing to the board's jack, for
 // Bluetooth the remembered devices (tap one to play on it; the one in use shows its state) and "+ Add device".
 // Add device opens the search view: Back, heading, a ~10 s search for devices in pairing mode, tap one to use it,
@@ -668,7 +669,7 @@ static void spk_swipe_poll(uint32_t now)
 }
 
 // ---- building ----
-// A rounded, tappable box (outline grey; filled = solid settings blue).
+// A rounded, tappable box (grey; filled = solid menu colour).
 static lv_obj_t *spk_box(lv_obj_t *parent, lv_coord_t w, lv_coord_t h, bool filled, lv_event_cb_t cb, void *arg)
 {
     lv_obj_t *b = lv_obj_create(parent);
@@ -725,7 +726,7 @@ static lv_obj_t *spk_list(lv_obj_t *view, lv_coord_t y, lv_coord_t h)
     return l;
 }
 
-// An outlined row in the settings blue ("+ Add device", "Search again").
+// An outlined row in the menu colour ("+ Add device", "Search again").
 static lv_obj_t *spk_action_row(lv_obj_t *list, const char *text, lv_event_cb_t cb)
 {
     lv_obj_t *r = spk_box(list, SPK_ROW_W, SPK_ROW_H, false, cb, NULL);
@@ -849,7 +850,7 @@ static void spk_build(void)
 // ---- tune list ----------------------------------------------------------------------------------------------
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
-// or turn the knob to move; the ring shows where you are in the list (amber on tunes, blue on settings). After the
+// or turn the knob to move; the ring shows where you are in the list (accent on tunes, menu colour on the menu pages). After the
 // tunes, the menu pages: Shuffle, Audio output, then the guide. The list is endless: after the guide comes the first
 // tune again, both ways (logic/list_wrap.h: a copy of the last page sits above the first, and of the first below
 // the last).
@@ -960,7 +961,7 @@ static lv_obj_t *list_page(uint16_t i)
         for (int h = 0; h < 2; h++) {
             lv_obj_t *half = spk_box(pill, SET_PILL_W / 2 - 4, SET_PILL_H - 8, true, set_pill_event,
                                      (void *)(uintptr_t)h);
-            lv_obj_set_style_bg_color(half, COL_ACCENT, 0);   // amber, like the tune pages' ring
+            lv_obj_set_style_bg_color(half, COL_ACCENT, 0);   // the accent, like the tune pages' ring
             lv_obj_align(half, h ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID, h ? -4 : 4, 0);
             spk_box_label(half, h ? "Set" : "Single", COL_TEXT);   // as on the Audio output page
             spk_seg_style(half, h == 0);

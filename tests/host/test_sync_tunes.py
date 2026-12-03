@@ -138,11 +138,15 @@ class Theme(unittest.TestCase):
         self.assertTrue(all(0xE000 <= cp <= 0xF8FF for cp in icons.values()))
         self.assertEqual(len(set(icons.values())), len(icons))
 
-    def test_default_colour_is_stable_and_bright(self):
-        c = st.default_colour(st.tune_id('Clare Jig'))
-        self.assertEqual(c, st.default_colour(st.tune_id('clare  jig')))
-        self.assertGreaterEqual(max(c >> 16, (c >> 8) & 255, c & 255), 230)
-        self.assertNotEqual(c, st.default_colour(st.tune_id('Silver Spear')))
+    def test_default_colour_comes_from_the_list_by_name(self):
+        self.assertEqual(st.djb2(b''), 5381)
+        self.assertEqual(st.djb2(b'a'), 177670)                     # 5381 * 33 + 97
+        c = st.default_colour('Clare Jig')
+        self.assertEqual(c, st.default_colour('clare  jig '))       # same tune, same colour
+        self.assertEqual(c, st.AUTO_COLOURS[st.djb2(b'clare jig') % 8])
+        titles = [f'Tune {i}' for i in range(40)]
+        self.assertTrue(all(st.default_colour(t) in st.AUTO_COLOURS for t in titles))
+        self.assertGreater(len({st.default_colour(t) for t in titles}), 4)   # spread over the list
 
 
 class Play1Proposal(unittest.TestCase):

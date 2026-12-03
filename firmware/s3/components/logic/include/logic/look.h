@@ -7,12 +7,13 @@
 extern "C" {
 #endif
 
-#define SPEED_RGB_SLOW   0x2EC4B6u   // teal
-#define SPEED_RGB_MEDIUM 0xF2A33Au   // amber
-#define SPEED_RGB_FAST   0xFF5A5Fu   // coral
+// Palette "Sea glass" (user's choice, 2026-12-03): cool to warm as the tempo rises.
+#define SPEED_RGB_SLOW   0x4C8DFFu   // blue
+#define SPEED_RGB_MEDIUM 0x5EE6C8u   // mint
+#define SPEED_RGB_FAST   0xFF6B81u   // rose
 
-// Colour of speed `index` of `count` (0xRRGGBB): slowest teal, middle amber, fastest coral, blended in between.
-// 1 speed: amber; 2: teal, coral; 3: teal, amber, coral exactly.
+// Colour of speed `index` of `count` (0xRRGGBB): slowest blue, middle mint, fastest rose, blended in between.
+// 1 speed: mint; 2: blue, rose; 3: blue, mint, rose exactly.
 uint32_t speed_rgb(uint8_t index, uint8_t count);
 
 // Timeline ring: the whole tune once round the edge, starting at the top, one segment per speed with its length in
