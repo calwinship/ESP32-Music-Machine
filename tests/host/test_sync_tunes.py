@@ -445,6 +445,32 @@ class SpeedsRender(unittest.TestCase):
     def test_atempo(self):
         self.render('atempo')
 
+    def test_adding_a_speed_stretches_only_that_one_and_parallel_matches(self):
+        import contextlib, io
+        from unittest import mock
+        calls, real = [], st.stretch_wav
+
+        def spy(src, dst, percent, how):
+            calls.append(percent)
+            real(src, dst, percent, how)
+
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / 'tone.m4a'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'sine=f=440:d=3:r=44100',
+                            '-c:a', 'aac', str(src)], check=True)
+            cache, three = Path(d) / 'cache', st.Library([50, 75, 100], 'atempo')
+            with mock.patch.object(st, 'stretch_wav', spy), contextlib.redirect_stdout(io.StringIO()):
+                st.prepare_speeds([src], st.Library([50, 100], 'atempo'), cache, 96, 44100, workers=2)
+                st.prepare_speeds([src], three, cache, 96, 44100, workers=2)
+                audio, starts, total = st.encode_speeds(src, three, cache, 96, 44100)
+            self.assertEqual(calls, [50, 75])                       # 50 % came from the cache the second time
+            direct = st.encode_speeds(src, three, Path(d) / 'fresh', 96, 44100)   # no prepare, own cache
+        self.assertEqual(direct, (audio, starts, total))
+        self.assertEqual(starts[0], 0)
+        self.assertAlmostEqual(starts[1], 8000, delta=60)               # 6 s at 50 % + 2 s gap
+        self.assertAlmostEqual(starts[2], 14000, delta=60)              # + 4 s at 75 % + 2 s gap
+        self.assertAlmostEqual(total / 44100, 17.0, delta=0.08)
+
     @unittest.skipUnless(shutil.which('rubberband'), 'needs rubberband')
     def test_rubberband(self):
         self.render('rubberband')

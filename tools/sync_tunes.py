@@ -971,31 +971,105 @@ def stretch_wav(src, dst, percent, how):
              '-c:a', 'pcm_f32le', str(dst)])
 
 
-def encode_speeds(src, library, cache_dir, bitrate_kbps, sample_rate):
-    """recording -> (MP3 bytes, start of each speed in ms): every speed in library.speeds in turn, slowest first,
-    SPEED_GAP_MS of silence between. Cached by content + settings (the starts in a .json next to the MP3).
-    Everything is turned down 1 dB first: time-stretching (and MP3) can push a loud master's peaks past full scale."""
-    settings = (f'speeds {library.speeds} {library.stretch} gap {SPEED_GAP_MS} -1dB '
-                f'mp3 cbr {bitrate_kbps}k {sample_rate}Hz {CHANNELS}ch v1')
-    h = hashlib.sha256(settings.encode())
-    with open(src, 'rb') as f:
+def file_digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(1 << 20), b''):
             h.update(chunk)
-    out, meta = cache_dir / f'{h.hexdigest()[:24]}.mp3', cache_dir / f'{h.hexdigest()[:24]}.json'
+    return h.hexdigest()
+
+
+def decode_base(src, dst, sample_rate):
+    """recording -> float WAV at 100 %, turned down 1 dB (see encode_speeds)."""
+    run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src), '-vn', '-ac', str(CHANNELS),
+         '-ar', str(sample_rate), '-af', 'volume=-1dB', '-c:a', 'pcm_f32le', str(dst)])
+
+
+def _stretch_paths(digest, percent, how, sample_rate, cache_dir):
+    key = hashlib.sha256(f'stretch {percent} {how} -1dB {sample_rate}Hz {CHANNELS}ch flac16 v1 {digest}'
+                         .encode()).hexdigest()[:24]
+    return cache_dir / f'{key}.flac', cache_dir / f'{key}.json'
+
+
+def stretched(src, digest, percent, how, sample_rate, cache_dir):
+    """One speed of a recording, time-stretched -> (16-bit FLAC in the cache, sample frames). Cached per speed, so
+    adding a speed to library.txt only stretches that one. 16 bits is far below what 96 kbps MP3 can carry."""
+    out, meta = _stretch_paths(digest, percent, how, sample_rate, cache_dir)
+    if not (out.exists() and meta.exists()):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as d:
+            base, part = Path(d) / 'speed100.wav', Path(d) / f'speed{percent}.wav'
+            decode_base(src, base, sample_rate)
+            stretch_wav(base, part, percent, how)
+            frames = wav_frames(part)
+            tmp = out.with_suffix('.tmp.flac')
+            run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(part), '-c:a', 'flac', '-sample_fmt', 's16',
+                 str(tmp)])
+            meta.write_text(json.dumps({'frames': frames}))
+            tmp.rename(out)
+    return out, json.loads(meta.read_text())['frames']
+
+
+def _speeds_paths(digest, library, cache_dir, bitrate_kbps, sample_rate):
+    settings = (f'speeds {library.speeds} {library.stretch} gap {SPEED_GAP_MS} -1dB '
+                f'mp3 cbr {bitrate_kbps}k {sample_rate}Hz {CHANNELS}ch v2 {digest}')
+    key = hashlib.sha256(settings.encode()).hexdigest()[:24]
+    return cache_dir / f'{key}.mp3', cache_dir / f'{key}.json'
+
+
+def prepare_speeds(srcs, library, cache_dir, bitrate_kbps, sample_rate, workers=None):
+    """Fill the cache for encode_speeds, several recordings at once (one process per core: Rubber Band uses one).
+    Stretches first, longest first, then the MP3s. Prints one line per finished job."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    workers = workers or os.cpu_count() or 4
+    todo = []
+    for src in srcs:
+        digest = file_digest(src)
+        if not all(p.exists() for p in _speeds_paths(digest, library, cache_dir, bitrate_kbps, sample_rate)):
+            todo.append((src, digest))
+    stretches = [(src, digest, pct) for src, digest in todo for pct in library.speeds if pct != 100
+                 and not all(p.exists() for p in _stretch_paths(digest, pct, library.stretch, sample_rate, cache_dir))]
+    stretches.sort(key=lambda j: -j[0].stat().st_size * 100 / j[2])
+    with ThreadPoolExecutor(workers) as pool:
+        for what, jobs in (('stretched', [(stretched, (s, g, p, library.stretch, sample_rate, cache_dir),
+                                           f'"{tune_title(s.stem)}" to {p} %') for s, g, p in stretches]),
+                           ('encoded', [(encode_speeds, (s, library, cache_dir, bitrate_kbps, sample_rate),
+                                         f'"{tune_title(s.stem)}"') for s, _ in todo])):
+            if not jobs:
+                continue
+            started = time.monotonic()
+            futures = {pool.submit(fn, *args): label for fn, args, label in jobs}
+            try:
+                for n, f in enumerate(as_completed(futures), 1):
+                    f.result()
+                    print(f'  {what} {futures[f]} ({n}/{len(jobs)}, {time.monotonic() - started:.0f} s)', flush=True)
+            except BaseException:
+                for f in futures:
+                    f.cancel()
+                raise
+
+
+def encode_speeds(src, library, cache_dir, bitrate_kbps, sample_rate):
+    """recording -> (MP3 bytes, start of each speed in ms): every speed in library.speeds in turn, slowest first,
+    SPEED_GAP_MS of silence between. Cached by content + settings (the starts in a .json next to the MP3); each
+    stretched speed is cached on its own too (stretched). prepare_speeds fills the cache in parallel.
+    Everything is turned down 1 dB first: time-stretching (and MP3) can push a loud master's peaks past full scale."""
+    digest = file_digest(src)
+    out, meta = _speeds_paths(digest, library, cache_dir, bitrate_kbps, sample_rate)
     if not (out.exists() and meta.exists()):
         cache_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            base = d / 'speed100.wav'
-            run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src), '-vn', '-ac', str(CHANNELS),
-                 '-ar', str(sample_rate), '-af', 'volume=-1dB', '-c:a', 'pcm_f32le', str(base)])
-            parts = []
+            parts, lengths = [], []
             for pct in library.speeds:
-                part = base if pct == 100 else d / f'speed{pct}.wav'
-                if pct != 100:
-                    stretch_wav(base, part, pct, library.stretch)
+                if pct == 100:
+                    part = d / 'speed100.wav'
+                    decode_base(src, part, sample_rate)
+                    n = wav_frames(part)
+                else:
+                    part, n = stretched(src, digest, pct, library.stretch, sample_rate, cache_dir)
                 parts.append(part)
-            lengths = [wav_frames(x) for x in parts]
+                lengths.append(n)
             gap_s = f'{SPEED_GAP_MS / 1000:g}'
             cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y']
             for i, part in enumerate(parts):
@@ -1155,9 +1229,10 @@ def main(argv=None):
         print(f'note: ignoring {name} (not {"/".join(RECORDING_EXTS)})')
 
     # 1. encode + parse (a library with speeds: each speed in turn, so the play starts are known exactly)
+    if library:
+        prepare_speeds([t.src for t in tunes], library, BUILD / 'cache', kbps, rate)
     for t in tunes:
         if library:
-            print(f'speeds: "{t.title}"...', flush=True)
             audio, t.markers_ms, want = encode_speeds(t.src, library, BUILD / 'cache', kbps, rate)
             t.stream = parse_mp3(audio)
         else:
