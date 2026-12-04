@@ -68,13 +68,14 @@ A second board (Dad's) gets its own folder of recordings and markers:
 - `markers/scottish_tunes/library.txt`: how its tunes are made:
 
   ```
-  speeds: 75 100
+  speeds: 60 75 100
   stretch: rubberband
   ```
 
-  Each recording becomes one tune: the whole track slowed to 75 % (same pitch), 2 s of silence, then the
-  original. The board shows them as Slow and Fast. Start times are worked out exactly, so there is nothing to mark.
-  75 % with Rubber Band won a blind listening test (2026-12-03). Needs `brew install rubberband`.
+  Each recording becomes one tune: the whole track slowed to 60 %, then to 75 % (same pitch), then the original,
+  with 2 s of silence between. The board shows them as Slow, Medium and Fast (2 speeds: Slow and Fast). Start times
+  are worked out exactly, so there is nothing to mark. 75 % with Rubber Band won a blind listening test
+  (2026-12-03); 60 % added at the user's request (2026-12-04). Needs `brew install rubberband`.
 - `markers/scottish_tunes/<title>.txt` is optional and may only set `icon:`, `colour:` and `artist:`.
 - `./sync-tunes --library scottish_tunes` writes them to the SD card of the board that is plugged in, so check
   which board it is. `./sync-tunes` alone still writes your own tunes.

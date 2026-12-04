@@ -1,5 +1,5 @@
 # Dad's board: bought tracks, each played slow then at full speed (./sync-tunes --library scottish_tunes).
 # speeds: percent of the recording's tempo, slowest first. stretch: rubberband (keeps the pitch; sounded best in the
 # blind listening test of 2026-12-03, docs/hardware.md) or atempo (ffmpeg's).
-speeds: 75 100
+speeds: 60 75 100
 stretch: rubberband
