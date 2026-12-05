@@ -32,14 +32,16 @@ uint8_t bright_duty(uint8_t level);      // backlight PWM duty 0..255
 
 // ---- auto-play: what happens when the speed playing ends (a button on the home screen) ---------------------------
 typedef enum {
-    AUTOPLAY_OFF,       // carry on through the tune's other speeds, stop at its end (as before)
+    AUTOPLAY_OFF,       // carry on through the tune's other speeds, stop at its end. No longer offered (user,
+                        // 2026-12-05: "not that useful"); an old saved Off becomes Next
     AUTOPLAY_NEXT,      // the next tune in list order (wrapping), at the start speed
     AUTOPLAY_SHUFFLE,   // a random other tune, at the start speed
     AUTOPLAY_REPEAT,    // the same speed again
     AUTOPLAY_COUNT
 } autoplay_mode_t;
 
-autoplay_mode_t autoplay_cycle(uint8_t mode);   // Off -> Next -> Shuffle -> Repeat -> Off
+#define AUTOPLAY_DEFAULT AUTOPLAY_NEXT
+autoplay_mode_t autoplay_cycle(uint8_t mode);   // Next -> Shuffle -> Repeat -> Next (Off or nonsense -> Next)
 const char *autoplay_name(uint8_t mode);        // "Off", "Next", "Shuffle", "Repeat"
 // The tune to play after `current` among tunes first..first+count-1 (one library), r any random number.
 // Repeat (and Off) give `current`.

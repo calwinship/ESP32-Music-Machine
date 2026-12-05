@@ -45,9 +45,11 @@ static void test_bright(void)
 
 static void test_autoplay(void)
 {
+    CHECK_EQ(autoplay_cycle(AUTOPLAY_NEXT), AUTOPLAY_SHUFFLE);
+    CHECK_EQ(autoplay_cycle(AUTOPLAY_SHUFFLE), AUTOPLAY_REPEAT);
+    CHECK_EQ(autoplay_cycle(AUTOPLAY_REPEAT), AUTOPLAY_NEXT);   // three modes: no Off any more
     CHECK_EQ(autoplay_cycle(AUTOPLAY_OFF), AUTOPLAY_NEXT);
-    CHECK_EQ(autoplay_cycle(AUTOPLAY_REPEAT), AUTOPLAY_OFF);
-    CHECK_EQ(autoplay_cycle(42), AUTOPLAY_OFF);
+    CHECK_EQ(autoplay_cycle(42), AUTOPLAY_NEXT);
     // library of tunes 10..14
     CHECK_EQ(autoplay_next_tune(AUTOPLAY_NEXT, 10, 5, 12, 0), 13);
     CHECK_EQ(autoplay_next_tune(AUTOPLAY_NEXT, 10, 5, 14, 0), 10);   // wraps inside the library

@@ -97,7 +97,7 @@ static uint32_t s_resume_id, s_resume_ms, s_resume_lib;
 static tune_library_t s_lib;    // the chosen tune's library
 static uint8_t s_lib_i;
 static volatile uint8_t s_start_speed = SPEED_PREF_DEFAULT;   // set by the UI
-static volatile uint8_t s_autoplay = AUTOPLAY_OFF;             // set by the UI
+static volatile uint8_t s_autoplay = AUTOPLAY_DEFAULT;         // set by the UI
 
 // ---- commands and status ------------------------------------------------------------------------------------
 static void send(cmd_type_t type, int32_t arg)

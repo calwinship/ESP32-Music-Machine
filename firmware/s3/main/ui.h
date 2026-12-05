@@ -1,18 +1,18 @@
 // Screen and input routing (LVGL). Call ui_start() once after bsp_display_start() and player_task_start().
 //
 //                    | home (now playing)        | tune list / libraries     | settings / audio output
-//   knob             | +/-2 s per click (*)      | move to the next tune     | scroll the rows
+//   knob             | skip +/-2 s per click (*)      | move to the next tune     | scroll the rows
 //   tap              | play/pause                | play the tapped tune      | rows and buttons
 //   double-tap       | restart the current speed | -                         | -
 //   ring (edge) tap  | play that speed from its start
-//   auto-play button | (bottom) next mode: Off -> Next -> Shuffle -> Repeat; the line under the time names it
+//   auto-play button | (bottom) next mode: Play in order -> Shuffle -> Repeat speed; the speed line names it
 //   hold (0.4 s)     | 3 s window: the knob sets the volume (*)
 //   swipe down       | the tune list (several libraries: the picker first) | -   | settings: back (rows at top)
 //   swipe up         | settings                  | back (follows the finger) | -
 //   swipe left/right | next / previous tune      | move between tunes        | audio output: right = back
 // Back is always the way a page came in: the list comes down from the top (back = up), Settings up from below
 // (back = down), the Audio output page in from the right (back = right).
-// (*) Settings "Turn knob: Volume" swaps these: turning sets the volume, the hold window seeks.
+// (*) Settings "Turn knob: Volume" swaps these: turning sets the volume, the hold window skips.
 // Home touches are classified by logic/touch_gesture.h (decided on release; a drag is never a tap) and logged
 // ("touch: ..."). Auto-play (not Off): when the speed playing ends, the next tune (list order or random) starts at the
 // start speed, or the same speed plays again (player_task.h). Tune list: the centred tune is shown big (icon, title,
@@ -20,7 +20,8 @@
 // moving list only stops it. Settings (logic/prefs.h, NVS via settings.h): Audio (opens the Audio output page: Jack |
 // Bluetooth, remembered devices, + Add device), Start speed (every tune chosen starts there), Turn knob, Brightness,
 // Storage used, firmware version.
-// Ring: the whole tune, one segment per speed (slow teal, medium amber, fast coral), played part bright.
+// Ring: the whole tune, one segment per speed; the speed playing is wider and bright (played part full, the rest
+// faint), the others narrower and dimmed.
 // Under the time: the current speed's name in its colour. Pause bars at the top while paused.
 // Background pure black; the tune's colour is only on its icon.
 // Battery icon (top): level from logic/battery.h, only while on battery (hidden on USB).

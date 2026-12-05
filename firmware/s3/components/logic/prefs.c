@@ -34,7 +34,7 @@ uint8_t bright_duty(uint8_t level)
 
 autoplay_mode_t autoplay_cycle(uint8_t mode)
 {
-    return (autoplay_mode_t)(mode + 1u < AUTOPLAY_COUNT ? mode + 1u : AUTOPLAY_OFF);
+    return mode == AUTOPLAY_NEXT ? AUTOPLAY_SHUFFLE : mode == AUTOPLAY_SHUFFLE ? AUTOPLAY_REPEAT : AUTOPLAY_NEXT;
 }
 
 const char *autoplay_name(uint8_t mode)

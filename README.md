@@ -28,11 +28,11 @@ with a smaller copy in its own flash as a fallback, so no phone is needed.
 |---|---|
 | **Play / pause** | Tap the screen |
 | **Jump back or forward** | Turn the knob: 2 s per click; fast turns add up |
-| **Choose a speed** | Tap that speed's segment of the ring round the edge; it plays from its start |
+| **Choose a speed** | Tap that speed's segment of the ring round the edge; it plays from its start. The speed playing is wider and bright, the others dimmed |
 | **Start this speed again** | Double-tap |
-| **Volume** | Press and hold, then turn the knob (0–10, saved). Settings can swap the two: turn = volume, hold = seek |
+| **Volume** | Press and hold, then turn the knob (0–10, saved). Settings can swap the two: turn = volume, hold = skip |
 | **Pick a tune** | Swipe down; scroll (one tune per flick) or turn the knob; tap a tune to play it; swipe right to go back. With several libraries on the card, swipe down shows the libraries first |
-| **Auto-play** | The button at the bottom: Off, Next, Shuffle, Repeat. When on, each tune plays only its start speed, then the next (or a random one, or the same again) follows |
+| **Auto-play** | The button at the bottom: Play in order, Shuffle, Repeat speed (its name shows where the speed name is). Each tune plays only its start speed, then the next (or a random one, or the same speed again) follows |
 | **Settings** | Swipe up: audio output (jack or Bluetooth), start speed (Slow, Medium, Fast: every tune you pick starts there), knob, brightness, storage used |
 | **Picks up where you left off** | After power-off, the same tune at the same place, paused |
 | **Battery** | Small icon at the top while on battery; hidden on USB. The screen dims after 20 s and goes dark after 1 min of playing (2 min paused); a touch or knob click wakes it |

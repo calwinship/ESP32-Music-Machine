@@ -162,8 +162,7 @@ static bool s_on_usb = true;        // until the first battery reading: never da
 static bool s_refresh_all = true;   // ui_refresh redraws everything (boot, and waking from dark)
 static uint8_t s_autoplay;          // auto-play mode (NVS), the button at the bottom of the home screen
 static lv_obj_t *s_auto_btn, *s_auto_icon;
-static lv_obj_t *s_auto_name;       // after a tap, in place of the time: the mode's name
-static uint32_t s_auto_changed_ms;  // ... for AUTO_HINT_MS
+static uint32_t s_auto_changed_ms;  // after a tap, the speed line names the mode for AUTO_HINT_MS
 #define AUTO_HINT_MS 2500
 #define AUTO_BTN_Y   134            // bottom of the column: symbol 124..144
 #define AUTO_TOUCH_Y 140            // its touch area: 104 x 56, 112..168 (taps land a little below the symbol; this
@@ -811,7 +810,7 @@ static void set_refresh(void)
         lv_label_set_text(s_set_val[SET_AUDIO], "Bluetooth");
     }
     lv_label_set_text(s_set_val[SET_SPEED], speed_pref_name(s_start_speed));
-    lv_label_set_text(s_set_val[SET_KNOB], s_knob_mode == KNOB_TURN_VOLUME ? "Volume" : "Seek");
+    lv_label_set_text(s_set_val[SET_KNOB], s_knob_mode == KNOB_TURN_VOLUME ? "Volume" : "Skip \xC2\xB1" "2 s");
     lv_label_set_text_fmt(s_set_val[SET_BRIGHT], "%u %%", (unsigned)bright_percent(s_bright));
 }
 
@@ -918,7 +917,7 @@ static lv_obj_t *set_row(lv_obj_t *list, int id, const char *name)
     lv_obj_t *v = lv_label_create(r);
     lv_obj_set_style_text_font(v, UI_FONT_TEXT, 0);
     lv_obj_set_style_text_color(v, id == SET_STORAGE ? COL_DIM : COL_SETTINGS, 0);
-    lv_obj_set_width(v, 100);
+    lv_obj_set_width(v, 118);   // "Skip ±2 s"
     lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
     lv_label_set_text(v, "");
@@ -1622,6 +1621,12 @@ static void col_event(lv_event_t *e)
 // Tapping a segment plays that speed from its start.
 static uint16_t deg(int32_t d10) { return (uint16_t)(((d10 + 5) / 10) % 360); }
 
+// The speed playing stands out: wider and bright, its played part full and the rest faint, so its progress shows by
+// contrast; the other speeds are narrower and dimmed (user, 2026-12-05: tapping Fast gave no sign it was chosen).
+#define TL_WIDTH_NOW   9
+#define TL_WIDTH_OTHER 5
+static int16_t s_tl_styled = -1;   // the speed the segments were styled for (-1: restyle)
+
 static void timeline_build(const player_status_t *st)
 {
     uint8_t n = st->speed_count > TUNE_INDEX_MAX_MARKERS ? TUNE_INDEX_MAX_MARKERS : st->speed_count;
@@ -1633,6 +1638,7 @@ static void timeline_build(const player_status_t *st)
     for (uint8_t i = 0; i < TUNE_INDEX_MAX_MARKERS; i++) {
         lv_obj_t *a = s_tl_seg[i];
         s_tl_shown_end[i] = -1;
+        s_tl_styled = -1;
         if (i >= s_tl_count) {
             lv_obj_add_flag(a, LV_OBJ_FLAG_HIDDEN);
             continue;
@@ -1662,6 +1668,16 @@ static void timeline_build(const player_status_t *st)
 
 static void timeline_show(uint8_t speed, uint32_t position_ms)
 {
+    if (speed != s_tl_styled) {
+        s_tl_styled = speed;
+        for (uint8_t i = 0; i < s_tl_count; i++) {
+            bool now = i == speed;
+            lv_obj_set_style_arc_width(s_tl_seg[i], now ? TL_WIDTH_NOW : TL_WIDTH_OTHER, LV_PART_MAIN);
+            lv_obj_set_style_arc_width(s_tl_seg[i], now ? TL_WIDTH_NOW : TL_WIDTH_OTHER, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_opa(s_tl_seg[i], now ? LV_OPA_30 : LV_OPA_20, LV_PART_MAIN);
+            s_tl_shown_end[i] = -1;   // the played part's opacity changes too: redraw it below
+        }
+    }
     for (uint8_t i = 0; i < s_tl_count; i++) {
         int32_t end = i < speed ? s_tl_a1[i]
                     : i > speed ? s_tl_a0[i]
@@ -1672,7 +1688,8 @@ static void timeline_show(uint8_t speed, uint32_t position_ms)
         }
         s_tl_shown_end[i] = e;
         bool any = e != deg(s_tl_a0[i]);
-        lv_obj_set_style_arc_opa(s_tl_seg[i], any ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(s_tl_seg[i], !any ? LV_OPA_TRANSP : i == speed ? LV_OPA_COVER : LV_OPA_50,
+                                 LV_PART_INDICATOR);
         if (any) {
             lv_arc_set_angles(s_tl_seg[i], deg(s_tl_a0[i]), (uint16_t)e);
         }
@@ -2188,7 +2205,6 @@ static void ui_refresh(lv_timer_t *t)
         lv_obj_align(s_title, LV_ALIGN_CENTER, 0, lay.title);
         lv_obj_align(s_time, LV_ALIGN_CENTER, 0, lay.time);
         lv_obj_align(s_sub, LV_ALIGN_CENTER, 0, lay.sub);
-        lv_obj_align(s_auto_name, LV_ALIGN_CENTER, 0, lay.time);
         if (has_artist) {
             char a[TUNE_INDEX_MAX_ARTIST + 1];
             text_for_font(a, sizeof(a), st.artist);
@@ -2239,18 +2255,14 @@ static void ui_refresh(lv_timer_t *t)
 
     // The line under the time: the current speed's name in its colour, or the volume while setting it.
     // Knob mode "seek": "Volume n" during the hold window. Knob mode "volume": "Volume n" for VOLUME_MODE_MS after
-    // a change, and "Seek" during the hold window.
+    // a change, and "Turn to skip" during the hold window. After an auto-play tap: the mode's name.
     bool hold = volume_mode_active(&s_vol_mode, now);
     bool vol = s_knob_mode == KNOB_TURN_VOLUME
                    ? !hold && s_volume_changed_ms && now - s_volume_changed_ms < VOLUME_MODE_MS
                    : hold;
     bool seek_hint = s_knob_mode == KNOB_TURN_VOLUME && hold;
     bool auto_hint = !vol && !seek_hint && s_auto_changed_ms && now - s_auto_changed_ms < AUTO_HINT_MS;
-    int32_t volume_shown = vol ? s_volume : seek_hint ? -3 : -1;
-    if (auto_hint) {
-        static const char *const k_name[] = {"Auto-play off", "Play in order", "Shuffle", "Repeat speed"};
-        lv_label_set_text(s_auto_name, k_name[s_autoplay % AUTOPLAY_COUNT]);   // set while it shows (2.5 s)
-    }
+    int32_t volume_shown = vol ? s_volume : seek_hint ? -3 : auto_hint ? -10 - s_autoplay : -1;
     if (volume_shown != shown_volume || speed_changed) {
         shown_volume = volume_shown;
         if (vol) {
@@ -2258,7 +2270,11 @@ static void ui_refresh(lv_timer_t *t)
             lv_label_set_text_fmt(s_sub, "Volume %d", (int)s_volume);
         } else if (seek_hint) {
             lv_obj_set_style_text_color(s_sub, COL_VOLUME, 0);
-            lv_label_set_text(s_sub, "Turn to seek");
+            lv_label_set_text(s_sub, "Turn to skip");
+        } else if (auto_hint) {   // the mode, where the speed name is (the time stays)
+            static const char *const k_name[] = {"Play in order", "Play in order", "Shuffle", "Repeat speed"};
+            lv_obj_set_style_text_color(s_sub, COL_ACCENT, 0);
+            lv_label_set_text(s_sub, k_name[s_autoplay % AUTOPLAY_COUNT]);
         } else {
             const char *name = speed_name(st.speed, st.speed_count);
             lv_obj_set_style_text_color(s_sub, speed_colour(st.speed, st.speed_count), 0);
@@ -2269,20 +2285,12 @@ static void ui_refresh(lv_timer_t *t)
             }
         }
     }
-    // While the auto-play hint shows, it takes the place of the time.
-    if (auto_hint) {
-        lv_obj_clear_flag(s_auto_name, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_time, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(s_auto_name, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_time, LV_OBJ_FLAG_HIDDEN);
-    }
     static int shown_auto = -1;
-    if (first || shown_auto != s_autoplay) {   // Off: the "next" symbol, dim; else that mode's symbol in the accent
+    if (first || shown_auto != s_autoplay) {   // the mode's symbol in the accent
         shown_auto = s_autoplay;
         static const char *const k_sym[] = {LV_SYMBOL_NEXT, LV_SYMBOL_NEXT, LV_SYMBOL_SHUFFLE, LV_SYMBOL_LOOP};
         lv_label_set_text(s_auto_icon, k_sym[s_autoplay % AUTOPLAY_COUNT]);
-        lv_obj_set_style_text_color(s_auto_icon, s_autoplay == AUTOPLAY_OFF ? COL_HINT : COL_ACCENT, 0);
+        lv_obj_set_style_text_color(s_auto_icon, COL_ACCENT, 0);
     }
     s_shown = st;
 
@@ -2446,7 +2454,10 @@ void ui_start(int32_t volume)
     s_start_speed = settings_u8(SETTING_DEF_SPEED, SPEED_PREF_DEFAULT) % SPEED_PREF_COUNT;
     s_knob_mode = settings_u8(SETTING_KNOB_MODE, KNOB_TURN_SEEKS) % KNOB_MODE_COUNT;
     s_bright = settings_u8(SETTING_BRIGHT, BRIGHT_DEFAULT) % BRIGHT_LEVELS;
-    s_autoplay = settings_u8(SETTING_AUTOPLAY, AUTOPLAY_OFF) % AUTOPLAY_COUNT;
+    s_autoplay = settings_u8(SETTING_AUTOPLAY, AUTOPLAY_DEFAULT) % AUTOPLAY_COUNT;
+    if (s_autoplay == AUTOPLAY_OFF) {
+        s_autoplay = AUTOPLAY_DEFAULT;   // Off is no longer offered (2026-12-05)
+    }
     player_task_set_start_speed(s_start_speed);
     player_task_set_autoplay(s_autoplay);
     ESP_LOGI(TAG, "settings: start speed %s, knob turn = %s, brightness %u %%, auto-play %s",
@@ -2478,8 +2489,6 @@ void ui_start(int32_t volume)
     lv_obj_add_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
     s_time = label(s_scr, UI_FONT_TIME, COL_TEXT, 0);   // placed by ui_refresh (layout_stack)
     s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, 0);
-    s_auto_name = label(s_scr, UI_FONT_TEXT, COL_ACCENT, 0);   // the auto-play hint (ui_refresh places and shows it)
-    lv_obj_add_flag(s_auto_name, LV_OBJ_FLAG_HIDDEN);
     // Auto-play button (drawing only; home_tap handles its area): the mode's symbol.
     s_auto_btn = plain(s_scr);
     lv_obj_set_size(s_auto_btn, AUTO_BTN_W, 24);
