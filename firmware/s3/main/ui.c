@@ -164,9 +164,10 @@ static uint8_t s_autoplay;          // auto-play mode (NVS), the button at the b
 static lv_obj_t *s_auto_btn, *s_auto_icon;
 static uint32_t s_auto_changed_ms;  // the line under the time names the new mode for AUTO_HINT_MS
 #define AUTO_HINT_MS 2000
-#define AUTO_BTN_Y   130            // bottom of the column: symbol 120..140; touch area 104 x 40
-#define AUTO_BTN_W   104
-#define AUTO_BTN_H   40
+#define AUTO_BTN_Y   134            // bottom of the column: symbol 124..144
+#define AUTO_TOUCH_Y 140            // its touch area: 104 x 56, 112..168 (taps land a little below the symbol; this
+#define AUTO_BTN_W   104            // area wins over the ring's band there, 2026-12-05 log)
+#define AUTO_BTN_H   56
 static player_status_t s_shown;
 static bool s_revealed;
 static uint32_t s_start_ms;
@@ -1763,20 +1764,20 @@ static void title_check_fit(uint16_t tunes)
 static void home_tap(int16_t x, int16_t y)
 {
     int32_t dx = x - BSP_LCD_H_RES / 2, dy = y - BSP_LCD_V_RES / 2;
+    if (abs(dx) <= AUTO_BTN_W / 2 && abs(dy - AUTO_TOUCH_Y) <= AUTO_BTN_H / 2) {   // auto-play: next mode
+        s_autoplay = autoplay_cycle(s_autoplay);
+        settings_save_u8(SETTING_AUTOPLAY, s_autoplay);
+        player_task_set_autoplay(s_autoplay);
+        s_auto_changed_ms = lv_tick_get();
+        ESP_LOGI(TAG, "auto-play: %s", autoplay_name(s_autoplay));
+        return;
+    }
     if (s_tl_count && ring_hit(dx, dy, TL_TOUCH_IN, TL_TOUCH_OUT)) {   // the band round the edge: a speed
         int32_t a = angle_d10(dx, dy);
         uint8_t to = timeline_segment_at(a, s_tl_count, s_tl_a0, s_tl_a1);
         ESP_LOGI(TAG, "ring tapped at %d deg: speed %u of %u", (int)(((a % 3600) + 3600) % 3600 / 10),
                  (unsigned)to + 1u, (unsigned)s_tl_count);
         player_task_play_speed(to);
-        return;
-    }
-    if (abs(dx) <= AUTO_BTN_W / 2 && abs(dy - AUTO_BTN_Y) <= AUTO_BTN_H / 2) {   // auto-play: next mode
-        s_autoplay = autoplay_cycle(s_autoplay);
-        settings_save_u8(SETTING_AUTOPLAY, s_autoplay);
-        player_task_set_autoplay(s_autoplay);
-        s_auto_changed_ms = lv_tick_get();
-        ESP_LOGI(TAG, "auto-play: %s", autoplay_name(s_autoplay));
         return;
     }
     if (tap_detector_tap(&s_taps, lv_tick_get()) == TAP_DOUBLE) {   // single taps: controls_poll, after the wait
@@ -1929,6 +1930,13 @@ static void list_settle_on_twin(void)
     }
 }
 
+// How long since `since`, 0 if `since` is later than `now` (a page opened during this poll stamps lv_tick_get(), which
+// can be past the poll's `now`: unsigned, that difference wrapped round and closed the page at once, 2026-12-05).
+static uint32_t idle_for(uint32_t now, uint32_t since)
+{
+    return (int32_t)(now - since) > 0 ? now - since : 0;
+}
+
 static void screen_apply(screen_state_t want, const char *why)
 {
     if (want == s_screen) {
@@ -1999,7 +2007,7 @@ static void controls_poll(lv_timer_t *t)
         if (indev && indev->proc.state == LV_INDEV_STATE_PRESSED) {
             s_set_input_ms = now;
         }
-        if (now - s_set_input_ms >= LIST_IDLE_MS) {
+        if (idle_for(now, s_set_input_ms) >= LIST_IDLE_MS) {
             set_close("idle");
         }
     } else if (s_list_open) {
@@ -2013,7 +2021,7 @@ static void controls_poll(lv_timer_t *t)
             s_list_input_ms = now;
         }
         list_settle_on_twin();
-        if (now - s_list_input_ms >= LIST_IDLE_MS) {
+        if (idle_for(now, s_list_input_ms) >= LIST_IDLE_MS) {
             list_close("idle", true);
             pick_close("idle");
         }
@@ -2026,7 +2034,7 @@ static void controls_poll(lv_timer_t *t)
             pick_knob(delta);
             s_pick_input_ms = now;
         }
-        if (now - s_pick_input_ms >= LIST_IDLE_MS) {
+        if (idle_for(now, s_pick_input_ms) >= LIST_IDLE_MS) {
             pick_close("idle");
         }
     } else if (volume_mode_active(&s_vol_mode, now) != (s_knob_mode == KNOB_TURN_VOLUME)) {
@@ -2430,7 +2438,7 @@ void ui_start(int32_t volume)
     s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, 0);
     // Auto-play button (drawing only; home_tap handles its area): the mode's symbol.
     s_auto_btn = plain(s_scr);
-    lv_obj_set_size(s_auto_btn, AUTO_BTN_W, AUTO_BTN_H);
+    lv_obj_set_size(s_auto_btn, AUTO_BTN_W, 24);
     lv_obj_align(s_auto_btn, LV_ALIGN_CENTER, 0, AUTO_BTN_Y);
     s_auto_icon = lv_label_create(s_auto_btn);
     lv_obj_set_style_text_font(s_auto_icon, &lv_font_montserrat_20, 0);

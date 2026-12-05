@@ -1643,7 +1643,7 @@ def write_preview(libs, out_dir):
 <div class="title" style="top:{180 + ty - lines * LINE_TEXT // 2}px">{html.escape(t.title)}</div>{artist}
 <div class="time" style="top:{180 + my - LINE_TIME // 2 - 6}px">1:23</div>
 <div class="sub" style="top:{180 + sy - LINE_SMALL // 2}px">Slow</div>
-<div class="auto" style="top:{180 + 130 - 10}px">&#x23ED;</div>
+<div class="auto" style="top:{180 + 134 - 10}px">&#x23ED;</div>
 </div><figcaption>{size} px{" (now)" if size == IMAGE_SIZE else ""}</figcaption>{warn}</figure>'''
 
     sections = []
