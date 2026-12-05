@@ -18,8 +18,12 @@ typedef struct {
     uint32_t elapsed_ms;                    // position in the recording (in a set: in the set)
     uint32_t total_ms;
     player_state_t state;
-    uint16_t tune;                          // the chosen tune, 0-based, in title order
-    uint16_t tune_count;
+    uint16_t tune;                          // the chosen tune, 0-based, in index order (libraries, then titles)
+    uint16_t tune_count;                    // in the whole index
+    uint8_t library;                        // the chosen tune's library (0-based) ...
+    uint8_t library_count;
+    uint32_t library_id;                    // ... its ID (0 before INDEX.BIN v5) ...
+    uint16_t lib_first, lib_count;          // ... and its tunes
     bool set;                               // playing the chosen tune as a set with its partner
     uint16_t partner;                       // set: the partner's index
     uint8_t speed;                          // current play (0-based) and how many the tune (or set) has
@@ -30,8 +34,10 @@ typedef struct {
 } player_status_t;
 
 // resume: start paused at this tune/position (as its set if resume_set and it still has its partner) if the tune
-// still exists; otherwise play the first tune from its first marker.
-void player_task_start(bool resume, uint32_t resume_tune_id, uint32_t resume_ms, bool resume_set);
+// still exists (in that library if it is still there, else the first tune with that ID); otherwise play the first
+// tune at the start speed.
+void player_task_start(bool resume, uint32_t resume_library_id, uint32_t resume_tune_id, uint32_t resume_ms,
+                       bool resume_set);
 // All safe from any task (e.g. LVGL callbacks). Commands are dropped if the queue is full.
 void player_task_tap(void);                     // play/pause; after the end: restart at the start speed
 void player_task_restart_speed(void);           // play the current speed from its start
@@ -52,6 +58,9 @@ typedef struct {
     uint16_t icon;                          // FontAwesome code point
     uint32_t total_ms;
     uint8_t speed_count;
-    int16_t partner;                        // its partner's index in a set of two, or -1
+    int16_t partner;                        // its partner's index in a set of two (same library), or -1
+    char image[TUNE_INDEX_MAX_NAME + 1];    // 8.3 name of its picture under BSP_TUNES_PATH, "" if none
 } player_tune_brief_t;
 bool player_tune_brief(uint16_t tune, player_tune_brief_t *out);
+// Library li of the index (valid once tune_count > 0): its name, ID and tunes. False if li is out of range.
+bool player_library(uint8_t li, tune_library_t *out);

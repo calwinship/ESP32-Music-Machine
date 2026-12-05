@@ -18,6 +18,7 @@ import mark  # noqa: E402
 FIXTURE = HERE / 'fixtures' / 'index_v2.bin'
 FIXTURE_V3 = HERE / 'fixtures' / 'index_v3.bin'
 FIXTURE_V4 = HERE / 'fixtures' / 'index_v4.bin'
+FIXTURE_V5 = HERE / 'fixtures' / 'index_v5.bin'
 
 
 class Titles(unittest.TestCase):
@@ -300,18 +301,40 @@ class Mp3At44k(unittest.TestCase):
 
 class Index(unittest.TestCase):
     def test_round_trip(self):
-        for version in (2, 3, 4):
-            tunes = st.fixture_tunes(version)
-            self.assertEqual(st.read_index(st.write_index(tunes, version)), tunes)
+        for version in (2, 3, 4, 5):
+            tunes, libs = st.fixture_tunes(version), st.fixture_libraries(version)
+            data = st.write_index(tunes, version, libs)
+            self.assertEqual(st.read_index(data), tunes)
+            if libs:
+                self.assertEqual(st.read_index_full(data)[0], libs)
 
     def test_golden_fixtures_are_unchanged(self):
         # If the format changes on purpose, regenerate both and update the C tests too:
         #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v2.bin
         #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v3.bin
         #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v4.bin
+        #   python3 tools/sync_tunes.py --write-test-fixture tests/host/fixtures/index_v5.bin
         self.assertEqual(st.write_index(st.fixture_tunes(2), 2), FIXTURE.read_bytes())
         self.assertEqual(st.write_index(st.fixture_tunes(3), 3), FIXTURE_V3.read_bytes())
-        self.assertEqual(st.write_index(st.fixture_tunes()), FIXTURE_V4.read_bytes())
+        self.assertEqual(st.write_index(st.fixture_tunes(4), 4), FIXTURE_V4.read_bytes())
+        self.assertEqual(st.write_index(st.fixture_tunes(), libraries=st.fixture_libraries()),
+                         FIXTURE_V5.read_bytes())
+
+    def test_v5_libraries_and_images(self):
+        libs, tunes = st.read_index_full(FIXTURE_V5.read_bytes())
+        self.assertEqual([(l.name, l.first, l.count) for l in libs], [('My tunes', 0, 2), ("Dad's tunes", 2, 1)])
+        self.assertEqual([t.image for t in tunes], ['', 'I02.IMG', 'I03.IMG'])
+        self.assertEqual(tunes[0].tune_id, tunes[2].tune_id)      # same title, two libraries
+        self.assertEqual(st.read_index_full(FIXTURE_V4.read_bytes())[0], [st.IndexLibrary('', 0, 2)])
+        bad = [[st.IndexLibrary('A', 0, 1), st.IndexLibrary('B', 2, 2)],     # a gap
+               [st.IndexLibrary('A', 0, 4)],                               # more tunes than there are
+               [st.IndexLibrary('A', 0, 2), st.IndexLibrary('a', 2, 1)],   # same name (ID)
+               [st.IndexLibrary('', 0, 3)]]                                # no name
+        for libraries in bad:
+            with self.assertRaises(st.SyncError, msg=libraries):
+                st.write_index(st.fixture_tunes(), libraries=libraries)
+        with self.assertRaises(st.SyncError):
+            st.write_index(st.fixture_tunes(5), 4)        # v4 has nowhere to put an image
 
     def test_v4_carries_the_artist(self):
         clare, nora = st.read_index(FIXTURE_V4.read_bytes())
@@ -378,11 +401,21 @@ class Libraries(unittest.TestCase):
         lib = st.parse_library('# dad\nspeeds: 75 100   # slow, full\nstretch: atempo\n', 'l')
         self.assertEqual((lib.speeds, lib.stretch), ([75, 100], 'atempo'))
         self.assertEqual(st.parse_library('speeds: 60%, 80%, 100%\n', 'l'), st.Library([60, 80, 100], 'rubberband'))
+        self.assertEqual(st.parse_library("name: Dad's tunes\n", 'l'), st.Library([], 'rubberband', "Dad's tunes"))
+        self.assertEqual(st.parse_library('speeds: 75 100\nname: Reels\n', 'l').name, 'Reels')
+
+    def test_titles(self):
+        self.assertEqual(st.library_title('own'), 'My tunes')
+        self.assertEqual(st.library_title(None), 'My tunes')
+        self.assertEqual(st.library_title('scottish_tunes'), 'Scottish tunes')
+        self.assertEqual(st.library_title('teacher-2026'), 'Teacher 2026')
+        self.assertEqual(st.library_id('My tunes'), st.library_id('my  TUNES'))   # normalised like a title
 
     def test_errors_name_the_line(self):
         bad = {'speeds: 100 75\n': 'l:1', 'speeds: 75\n': 'l:1', 'speeds: 20 100\n': 'l:1', 'speeds: 75 101\n': 'l:1',
                'speeds: slow fast\n': 'l:1', 'speeds: 75 100\nstretch: magic\n': 'l:2', 'tempo: 90\n': 'l:1',
-               'speeds: 75 100\nspeeds: 50 100\n': 'l:2', 'just words\n': 'l:1', '# nothing\n': 'speeds'}
+               'speeds: 75 100\nspeeds: 50 100\n': 'l:2', 'just words\n': 'l:1', '# nothing\n': 'speeds',
+               'name: a\nname: b\n': 'l:2', 'name: ' + 'x' * 41 + '\n': 'l:1', 'name: a\nstretch: atempo\n': 'stretch'}
         for text, where in bad.items():
             with self.assertRaises(st.SyncError, msg=text) as cm:
                 st.parse_library(text, 'l')
@@ -397,6 +430,7 @@ class Libraries(unittest.TestCase):
 
     def test_library_dirs(self):
         self.assertEqual(st.library_dirs(None), (st.RECORDINGS, st.MARKERS))
+        self.assertEqual(st.library_dirs('own'), (st.RECORDINGS, st.MARKERS))
         for bad in ('../x', 'not-synced', 'a b', ''):
             with self.assertRaises(st.SyncError):
                 st.library_dirs(bad)

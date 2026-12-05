@@ -72,16 +72,23 @@ MAX_TITLE_BYTES = 100
 MAX_ARTIST_BYTES = 64
 SECTOR = 4096               # FAT sector = flash sector, as IDF's fatfs_create_rawflash_image uses
 SD_SECTOR = 512             # FAT sector on the SD card = the card's sector (FatFs needs them equal)
-ROOT_ENTRIES = 512          # fatfsgen default
+ROOT_ENTRIES = 512          # fatfsgen default (the built-in partition)
+SD_ROOT_ENTRIES = 1024      # SD card: tunes + their images + INDEX.BIN all sit in the root directory
 FAT12_MAX_CLUSTERS = 4085   # FatFs: <= this many clusters is FAT12
 
 INDEX_MAGIC = b'TIDX'
-INDEX_VERSION = 4                                   # v3 added the partner (sets of two), v4 the artist
+INDEX_VERSION = 5                                   # v3 added the partner (sets of two), v4 the artist,
+                                                    # v5 libraries and an image per tune
 CODEC_MP3 = 1
 INDEX_HEADER = struct.Struct('<4sHHB3xI')            # magic, version, tune count, codec, total length (incl. CRC)
 INDEX_RECORD = {2: struct.Struct('<IIIIIHHHBBBBHI'),  # see write_index()
                 3: struct.Struct('<IIIIIHHHBBBBHII'),
-                4: struct.Struct('<IIIIIHHHBBBBHIIB3x')}
+                4: struct.Struct('<IIIIIHHHBBBBHIIB3x'),
+                5: struct.Struct('<IIIIIHHHBBBBHIIBB2x')}
+INDEX_LIBS = struct.Struct('<B3x')                  # v5, after the header: library count
+INDEX_LIB = struct.Struct('<IHHB3x')                # v5, each library: id, first tune, tune count, name length
+MAX_LIBRARIES = 16
+MAX_LIBRARY_NAME_BYTES = 40
 INDEX_SECOND = struct.Struct('<II')                 # byte offset, frame number where decoding starts
 
 
@@ -325,12 +332,27 @@ SPEED_GAP_MS = 2000            # silence between the speeds of a tune made from 
 @dataclass
 class Library:
     speeds: list                   # percent of the recording's tempo, slowest first; 100 = the recording itself
+                                   # ([] = none: the recordings play as they are, with marker files)
     stretch: str = 'rubberband'    # time-stretch that keeps the pitch (listening test 2026-12-03: rubberband)
+    name: str = None               # shown in the board's library picker (None: library_title of the folder)
+
+
+OWN_LIBRARY = 'own'   # --library own: your own tunes, recordings/ + markers/ (the default)
+
+
+def library_title(name):
+    """Default picker name of a library: "My tunes" for your own, else the folder name ("scottish_tunes" ->
+    "Scottish tunes")."""
+    if name in (None, OWN_LIBRARY):
+        return 'My tunes'
+    words = re.sub(r'[_-]+', ' ', name).strip()
+    return words[:1].upper() + words[1:]
 
 
 def library_dirs(name):
-    """--library NAME -> (recordings dir, markers dir). None -> the user's own library (recordings/, markers/)."""
-    if name is None:
+    """--library NAME -> (recordings dir, markers dir). None or "own" -> the user's own library (recordings/,
+    markers/)."""
+    if name in (None, OWN_LIBRARY):
         return RECORDINGS, MARKERS
     if not re.fullmatch(r'[A-Za-z0-9_-]+', name) or name == 'not-synced':
         raise SyncError(f'library {name!r}: use the name of a folder in recordings/ (letters, digits, _ and -)')
@@ -344,15 +366,17 @@ def parse_library(text, where):
     """markers/<library>/library.txt:
          speeds: 75 100        percent of the recording's tempo, slowest first (2 to 8 of them, 25..100)
          stretch: rubberband   or atempo (ffmpeg's)
-    '#' starts a comment. Every recording then becomes one tune: each speed in turn, SPEED_GAP_MS apart."""
-    speeds, stretch = None, None
+         name: Dad's tunes     shown in the board's library picker (optional)
+    '#' starts a comment. With speeds, every recording becomes one tune: each speed in turn, SPEED_GAP_MS apart.
+    Without (only a name), the recordings play as they are, with marker files as in your own library."""
+    speeds, stretch, title = None, None, None
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.split('#', 1)[0].strip()
         if not line:
             continue
         key = _KEY_RE.match(line)
         if not key:
-            raise SyncError(f'{where}:{lineno}: write a setting as "name: value" (speeds, stretch)')
+            raise SyncError(f'{where}:{lineno}: write a setting as "name: value" (speeds, stretch, name)')
         name, value = key.group(1).lower(), key.group(2).strip()
         if name == 'speeds':
             if speeds is not None:
@@ -373,11 +397,19 @@ def parse_library(text, where):
             if value.lower() not in STRETCHES:
                 raise SyncError(f'{where}:{lineno}: stretch is one of {", ".join(STRETCHES)}')
             stretch = value.lower()
+        elif name == 'name':
+            if title is not None:
+                raise SyncError(f'{where}:{lineno}: name given twice')
+            if not value or len(value.encode('utf-8')) > MAX_LIBRARY_NAME_BYTES:
+                raise SyncError(f'{where}:{lineno}: a name of 1 to {MAX_LIBRARY_NAME_BYTES} bytes')
+            title = value
         else:
-            raise SyncError(f'{where}:{lineno}: unknown setting {name!r} (speeds, stretch)')
-    if speeds is None:
-        raise SyncError(f'{where}: no "speeds:" line')
-    return Library(speeds=speeds, stretch=stretch or 'rubberband')
+            raise SyncError(f'{where}:{lineno}: unknown setting {name!r} (speeds, stretch, name)')
+    if speeds is None and title is None:
+        raise SyncError(f'{where}: no "speeds:" (or "name:") line')
+    if stretch is not None and speeds is None:
+        raise SyncError(f'{where}: "stretch:" needs "speeds:"')
+    return Library(speeds=speeds or [], stretch=stretch or 'rubberband', name=title)
 
 
 def speed_starts(lengths, sample_rate, gap_ms=SPEED_GAP_MS):
@@ -726,34 +758,82 @@ class IndexTune:
     colour: int = 0x6BADFF   # 0xRRGGBB
     partner_id: int = 0      # tune ID of its partner in a set of two (0 = none; v3)
     artist: str = ''         # shown under the title ('' = none; v4)
+    image: str = ''          # 8.3 name of its picture on the card ('' = none: the colour icon; v5)
 
 
-def write_index(tunes, version=INDEX_VERSION):
-    """Little-endian. Header (16 B) | records | CRC32 (zlib) of everything before it.
+@dataclass
+class IndexLibrary:
+    name: str                # shown in the library picker
+    first: int               # its tunes are first..first+count-1 in the index
+    count: int
+
+    @property
+    def library_id(self):
+        return library_id(self.name)
+
+
+def library_id(name):
+    """Stable ID of a library (FNV-1a of its normalised name, like a tune's); the board remembers it to resume."""
+    return fnv1a32(tune_key(name).encode('utf-8')) or 1
+
+
+def write_index(tunes, version=INDEX_VERSION, libraries=None):
+    """Little-endian. Header (16 B) | [v5: library table] | records | CRC32 (zlib) of everything before it.
+    v5 library table: u8 count, 3 zero bytes, then per library u32 id, u16 first tune, u16 tune count, u8 name_len,
+    3 zero bytes, name (UTF-8). Libraries cover the tunes in order, each at least one tune; libraries=None = one
+    library "Tunes" holding them all.
     Record: u32 record_len, u32 tune_id, u32 sample_rate, u32 total_samples, u32 file_bytes, u16 delay,
     u16 samples_per_frame, u16 seconds_count, u8 channels, u8 marker_count, u8 file_name_len, u8 title_len,
     u16 icon (FontAwesome codepoint), u32 colour (0x00RRGGBB), [v3: u32 partner_id], [v4: u8 artist_len, 3 zero
     bytes], file name (ASCII), title (UTF-8), [v4: artist (UTF-8)], u32 marker ms x marker_count,
     {u32 offset, u32 frame} x seconds. (v1 had u16 reserved and no colour.)
-    version=2 and 3 only write the old golden test fixtures."""
+    v5 record: as v4 but the byte after artist_len is image_len (then 2 zero bytes), and the image name (ASCII 8.3)
+    follows the artist.
+    version=2, 3 and 4 only write the old golden test fixtures."""
     record = INDEX_RECORD[version]
     body = b''
+    if version >= 5:
+        if libraries is None:
+            libraries = [IndexLibrary('Tunes', 0, len(tunes))]
+        if not 1 <= len(libraries) <= MAX_LIBRARIES:
+            raise SyncError(f'{len(libraries)} libraries: the index holds 1 to {MAX_LIBRARIES}')
+        at, ids = 0, set()
+        body += INDEX_LIBS.pack(len(libraries))
+        for lib in libraries:
+            name = lib.name.encode('utf-8')
+            if lib.first != at or lib.count < 1 or not name or len(name) > MAX_LIBRARY_NAME_BYTES or b'\0' in name:
+                raise SyncError(f'library {lib.name!r}: empty, out of order or name too long for the index')
+            if lib.library_id in ids:
+                raise SyncError(f'library {lib.name!r}: two libraries with the same name')
+            ids.add(lib.library_id)
+            at += lib.count
+            body += INDEX_LIB.pack(lib.library_id, lib.first, lib.count, len(name)) + name
+        if at != len(tunes):
+            raise SyncError('libraries do not cover every tune')
+    elif libraries is not None and len(libraries) > 1:
+        raise SyncError(f'index v{version} holds one library')
     for t in tunes:
         name, title = t.file_name.encode('ascii'), t.title.encode('utf-8')
         artist = t.artist.encode('utf-8') if version >= 4 else b''
+        image = t.image.encode('ascii') if version >= 5 else b''
         if version < 4 and t.artist:
             raise SyncError(f'{t.title}: index v{version} has no artist')
+        if version < 5 and t.image:
+            raise SyncError(f'{t.title}: index v{version} has no image')
+        if len(image) > 12 or b'/' in image:
+            raise SyncError(f'{t.title}: image name {t.image!r} is not an 8.3 name')
         if (len(title) > MAX_TITLE_BYTES or len(name) > 12 or len(t.markers_ms) > MAX_MARKERS
                 or len(artist) > MAX_ARTIST_BYTES or b'\0' in title + artist
                 or not 0xE000 <= t.icon <= 0xF8FF or not 0 <= t.colour <= 0xFFFFFF):
             raise SyncError(f'{t.title}: title, artist, file name or marker list too long for the index')
-        tail = name + title + artist + b''.join(struct.pack('<I', m) for m in t.markers_ms)
+        tail = name + title + artist + image + b''.join(struct.pack('<I', m) for m in t.markers_ms)
         tail += b''.join(INDEX_SECOND.pack(off, fr) for off, fr in t.seconds)
         rec_len = record.size + len(tail)
         fields = [rec_len, t.tune_id, t.sample_rate, t.total_samples, t.file_bytes, t.delay, t.samples_per_frame,
                   len(t.seconds), t.channels, len(t.markers_ms), len(name), len(title), t.icon, t.colour]
         fields += [t.partner_id] if version >= 3 else []
         fields += [len(artist)] if version >= 4 else []
+        fields += [len(image)] if version >= 5 else []
         body += record.pack(*fields) + tail
     total = INDEX_HEADER.size + len(body) + 4
     data = INDEX_HEADER.pack(INDEX_MAGIC, version, len(tunes), CODEC_MP3, total) + body
@@ -761,7 +841,12 @@ def write_index(tunes, version=INDEX_VERSION):
 
 
 def read_index(data):
-    """Inverse of write_index (used by tests and as a self-check before flashing)."""
+    """Inverse of write_index: the tunes (used by tests and as a self-check before flashing)."""
+    return read_index_full(data)[1]
+
+
+def read_index_full(data):
+    """Inverse of write_index: (libraries, tunes). Before v5: one library "" holding every tune."""
     if len(data) < INDEX_HEADER.size + 4 or zlib.crc32(data[:-4]) != struct.unpack('<I', data[-4:])[0]:
         raise SyncError('index: bad size or CRC')
     magic, version, count, codec, total = INDEX_HEADER.unpack_from(data)
@@ -769,38 +854,62 @@ def read_index(data):
         raise SyncError('index: bad header')
     record = INDEX_RECORD[version]
     pos, tunes = INDEX_HEADER.size, []
+    libraries = [IndexLibrary('', 0, count)]
+    if version >= 5:
+        (n_lib,) = INDEX_LIBS.unpack_from(data, pos)
+        pos += INDEX_LIBS.size
+        libraries = []
+        for _ in range(n_lib):
+            lid, first, n, name_len = INDEX_LIB.unpack_from(data, pos)
+            pos += INDEX_LIB.size
+            libraries.append(IndexLibrary(data[pos:pos + name_len].decode('utf-8'), first, n))
+            pos += name_len
+            if lid != libraries[-1].library_id:
+                raise SyncError('index: library ID does not match its name')
     for _ in range(count):
         (rec_len, tid, sr, total_samples, file_bytes, delay, spf, n_sec, ch, n_mark, name_len, title_len,
          icon, colour, *extra) = record.unpack_from(data, pos)
         partner = extra[0] if version >= 3 else 0
         artist_len = extra[1] if version >= 4 else 0
+        image_len = extra[2] if version >= 5 else 0
         p = pos + record.size
         name = data[p:p + name_len].decode('ascii'); p += name_len
         title = data[p:p + title_len].decode('utf-8'); p += title_len
         artist = data[p:p + artist_len].decode('utf-8'); p += artist_len
+        image = data[p:p + image_len].decode('ascii'); p += image_len
         markers = list(struct.unpack_from(f'<{n_mark}I', data, p)); p += 4 * n_mark
         seconds = [INDEX_SECOND.unpack_from(data, p + 8 * i) for i in range(n_sec)]; p += 8 * n_sec
         if p - pos != rec_len:
             raise SyncError('index: record length mismatch')
         tunes.append(IndexTune(tid, title, name, sr, ch, total_samples, file_bytes, delay, spf, markers, seconds,
-                               icon, colour, partner, artist))
+                               icon, colour, partner, artist, image))
         pos = p
     if pos != len(data) - 4:
         raise SyncError('index: trailing bytes')
-    return tunes
+    return libraries, tunes
+
+
+def fixture_libraries(version=INDEX_VERSION):
+    """v5 fixture: two libraries, the second holding a tune with the same title as one in the first."""
+    return [IndexLibrary('My tunes', 0, 2), IndexLibrary("Dad's tunes", 2, 1)] if version >= 5 else None
 
 
 def fixture_tunes(version=INDEX_VERSION):
     """Fixed data for tests/host/fixtures/index_v<version>.bin, which the C index parser (components/logic) also
-    reads. v3: the two tunes are a set. v4: the first has an artist."""
+    reads. v3: the two tunes are a set. v4: the first has an artist. v5: libraries (fixture_libraries), a third
+    tune "Clare Jig" in the second library (same ID as the first one, different file, an image)."""
     clare, nora = tune_id('Clare Jig'), tune_id('Nóra Chríonna')
+    extra = [IndexTune(clare, 'Clare Jig', 'T03.MP3', 32000, 1, 64000, 288 * 2, 1105, 1152, [100],
+                       [(0, 0), (144, 1)], icon=0xF001, colour=0xFF6B81, artist='Phil Cunningham',
+                       image='I03.IMG')] if version >= 5 else []
     return [
         IndexTune(clare, 'Clare Jig', 'T01.MP3', 32000, 1, 96000, 432 * 2, 1105, 1152,
                   [500, 2000], [(0, 0), (144, 1), (288, 2)], icon=0xF06C, colour=0x2EC4B6,
                   partner_id=nora if version >= 3 else 0, artist='Máirtín O\'Connor' if version >= 4 else ''),
         IndexTune(nora, 'Nóra Chríonna', 'T02.MP3', 32000, 1, 16000, 288, 1105, 1152,
-                  [], [(0, 0)], icon=0xF186, colour=0xB388FF, partner_id=clare if version >= 3 else 0),
-    ]
+                  [], [(0, 0)], icon=0xF186, colour=0xB388FF, partner_id=clare if version >= 3 else 0,
+                  image='I02.IMG' if version >= 5 else ''),
+    ] + extra
 
 
 # ---------------------------------------------------------------- partition and FAT image sizing
@@ -1239,37 +1348,31 @@ def write_card(image, tune_count, wipe):
 
 # ---------------------------------------------------------------- main
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog='sync-tunes', description=__doc__.split('\n\n')[0])
-    ap.add_argument('--no-flash', action='store_true', help='do everything except writing to the board')
-    ap.add_argument('--built-in', action='store_true',
-                    help=f'write the built-in flash `tunes` partition ({FLASH_BITRATE_KBPS} kbps, '
-                         f'{FLASH_SAMPLE_RATE / 1000:g} kHz) instead of the SD card ({SD_BITRATE_KBPS} kbps, '
-                         f'{SD_SAMPLE_RATE / 1000:g} kHz)')
-    ap.add_argument('--library', metavar='NAME',
-                    help='sync recordings/NAME/ (markers in markers/NAME/) instead of your own tunes: for another '
-                         'board. markers/NAME/library.txt can make each recording into slow + full speed')
-    ap.add_argument('--wipe-card', action='store_true',
-                    help='allow erasing an SD card that does not hold tunes yet (a new card)')
-    ap.add_argument('--write-test-fixture', metavar='PATH', help=argparse.SUPPRESS)
-    args = ap.parse_args(argv)
+@dataclass
+class LoadedLibrary:
+    name: str                # as given to --library ("own": your own tunes)
+    title: str               # shown in the board's library picker
+    tunes: list
+    rel_markers: Path
+    new_markers: list
+    orphans: list
+    pairs: list
+    waiting: list
+    by_key: dict
 
-    if args.write_test_fixture:   # index_v2.bin or index_v3.bin
-        version = int(re.search(r'v(\d+)', Path(args.write_test_fixture).name).group(1))
-        Path(args.write_test_fixture).write_bytes(write_index(fixture_tunes(version), version))
-        return 0
 
-    to_card = not args.built_in
-    kbps = SD_BITRATE_KBPS if to_card else FLASH_BITRATE_KBPS
-    rate = SD_SAMPLE_RATE if to_card else FLASH_SAMPLE_RATE
-    recordings, markers = library_dirs(args.library)
+def load_library(name, kbps, rate, icons):
+    """Steps 1-2b for one library: encode its recordings, read (or guess) their markers, icons, colours, artists,
+    and pair its sets."""
+    recordings, markers = library_dirs(name)
     rel_markers = markers.relative_to(ROOT)
-    build = BUILD / args.library if args.library else BUILD
     library_path = markers / LIBRARY_FILE
-    library = (parse_library(library_path.read_text(encoding='utf-8'), f'{rel_markers}/{LIBRARY_FILE}')
-               if library_path.exists() else None)
-    if args.library:
-        print(f'sync-tunes: library "{args.library}" ({recordings.relative_to(ROOT)}/)'
+    cfg = (parse_library(library_path.read_text(encoding='utf-8'), f'{rel_markers}/{LIBRARY_FILE}')
+           if library_path.exists() else None)
+    library = cfg if cfg and cfg.speeds else None   # speeds: each recording becomes slow + ... + full speed
+    title = cfg.name if cfg and cfg.name else library_title(name)
+    if name != OWN_LIBRARY:
+        print(f'sync-tunes: library "{name}" ({recordings.relative_to(ROOT)}/, shown as "{title}")'
               + (f': speeds {", ".join(f"{v} %" for v in library.speeds)} ({library.stretch})' if library else ''))
     tunes, ignored = scan(recordings)
     if not tunes:
@@ -1294,7 +1397,6 @@ def main(argv=None):
                             f'{want / rate:.3f} s expected')
 
     # 2. markers, icon, colour, artist
-    icons = load_icons()
     marker_files = find_marker_files(markers)
     keys = {tune_key(t.title) for t in tunes}
     today = datetime.date.today().isoformat()
@@ -1341,14 +1443,122 @@ def main(argv=None):
         if tune_key(t.title) in partner:
             t.partner_id = by_key[partner[tune_key(t.title)]].tune_id
 
+    return LoadedLibrary(name, title, tunes, rel_markers, new_markers, orphans, pairs, waiting, by_key)
+
+
+def new_library(name):
+    """--new-library NAME: recordings/NAME/ and markers/NAME/library.txt (a template), nothing else."""
+    if name == OWN_LIBRARY:
+        raise SyncError(f'"{OWN_LIBRARY}" is your own library (recordings/, markers/)')
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', name) or name == 'not-synced':
+        raise SyncError(f'library {name!r}: use letters, digits, _ and - (it becomes a folder name)')
+    rec, markers = RECORDINGS / name, MARKERS / name
+    lib_file = markers / LIBRARY_FILE
+    if lib_file.exists():
+        raise SyncError(f'{lib_file.relative_to(ROOT)} already exists: nothing changed')
+    rec.mkdir(parents=True, exist_ok=True)
+    markers.mkdir(parents=True, exist_ok=True)
+    lib_file.write_text(f'''# Library "{name}": ./sync-tunes --library {name} (several: --library own --library {name})
+# Its recordings go in recordings/{name}/ (file name = title), markers and sets.txt in this folder.
+# name: what the board's library picker shows.
+name: {library_title(name)}
+# speeds: each recording becomes one tune played at each speed in turn (percent of its tempo, slowest first),
+# made with Rubber Band. Without it, the recordings play as they are and their play starts go in marker files.
+# speeds: 60 75 100
+''', encoding='utf-8')
+    print(f'sync-tunes: made {rec.relative_to(ROOT)}/ and {lib_file.relative_to(ROOT)}. Put the recordings in, check '
+          f'the name (and speeds) in {LIBRARY_FILE}, then: ./sync-tunes --library {name}')
+    return 0
+
+
+def report_library(lib):
+    """Markers guessed, marker files without a recording, and sets: for one library."""
+    if lib.new_markers:
+        print(f'\nmarkers: new recordings got their play starts guessed (written to {lib.rel_markers}/). On the board, '
+              'tap each speed on the ring and listen; if one starts in the wrong place: ./mark "<title>", then '
+              './sync-tunes')
+        for t in lib.new_markers:
+            print(f'  {", ".join(format_time_ms(m) for m in t.markers_ms):<24} {t.title}')
+    if lib.orphans:
+        print(f'\nmarkers: no recording for: {", ".join(lib.orphans)} ({lib.rel_markers}/)')
+    if lib.pairs:
+        print(f'\nsets: {len(lib.pairs) - len(lib.waiting)} of {len(lib.pairs)} pairs ready '
+              f'({lib.rel_markers}/{SETS_FILE})')
+        for _, a, b in lib.pairs:
+            ta, tb = lib.by_key.get(tune_key(a)), lib.by_key.get(tune_key(b))
+            if ta and tb:
+                na, nb = max(1, len(ta.markers_ms)), max(1, len(tb.markers_ms))
+                note = ''
+                if na != nb:
+                    pa, pb = set_plays(na, nb)
+                    note = (f'  (plays differ: {na} vs {nb}; the set uses plays '
+                            f'{", ".join(str(i + 1) for i in pa)} of {ta.title} and '
+                            f'{", ".join(str(i + 1) for i in pb)} of {tb.title})')
+                print(f'  {ta.title} + {tb.title}{note}')
+        if lib.waiting:
+            print('sets: waiting for a recording (the name must match exactly; case and spaces don\'t matter):')
+            for a, b in lib.waiting:
+                missing = [t for t in (a, b) if tune_key(t) not in lib.by_key]
+                print(f'  {a} + {b}  (no recording: {", ".join(missing)})')
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='sync-tunes', description=__doc__.split('\n\n')[0])
+    ap.add_argument('--no-flash', action='store_true', help='do everything except writing to the board')
+    ap.add_argument('--built-in', action='store_true',
+                    help=f'write the built-in flash `tunes` partition ({FLASH_BITRATE_KBPS} kbps, '
+                         f'{FLASH_SAMPLE_RATE / 1000:g} kHz) instead of the SD card ({SD_BITRATE_KBPS} kbps, '
+                         f'{SD_SAMPLE_RATE / 1000:g} kHz)')
+    ap.add_argument('--library', metavar='NAME', action='append',
+                    help='sync recordings/NAME/ (markers in markers/NAME/) instead of your own tunes: for another '
+                         'board. markers/NAME/library.txt can make each recording into slow + full speed and name '
+                         'the library. Give it more than once for several libraries on one board ("own" = your '
+                         'own tunes); the board then asks which library first')
+    ap.add_argument('--new-library', metavar='NAME',
+                    help='make the folders for a new library (recordings/NAME/, markers/NAME/library.txt) and stop')
+    ap.add_argument('--wipe-card', action='store_true',
+                    help='allow erasing an SD card that does not hold tunes yet (a new card)')
+    ap.add_argument('--write-test-fixture', metavar='PATH', help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+
+    if args.write_test_fixture:   # index_v2.bin or index_v3.bin
+        version = int(re.search(r'v(\d+)', Path(args.write_test_fixture).name).group(1))
+        Path(args.write_test_fixture).write_bytes(write_index(fixture_tunes(version), version,
+                                                             fixture_libraries(version)))
+        return 0
+
+    if args.new_library:
+        return new_library(args.new_library)
+    names = args.library or [OWN_LIBRARY]
+    if len({n.lower() for n in names}) != len(names):
+        raise SyncError('a library is named twice')
+    for n in names:
+        library_dirs(n)   # check every name before the slow part
+    to_card = not args.built_in
+    kbps = SD_BITRATE_KBPS if to_card else FLASH_BITRATE_KBPS
+    rate = SD_SAMPLE_RATE if to_card else FLASH_SAMPLE_RATE
+    build = BUILD if names == [OWN_LIBRARY] else BUILD / '+'.join(names)
+    icons = load_icons()
+    libs = [load_library(n, kbps, rate, icons) for n in names]
+    if len({lib.title.lower() for lib in libs}) != len(libs):
+        raise SyncError('two libraries have the same name: set "name:" in one\'s library.txt')
+    tunes = [t for lib in libs for t in lib.tunes]
+
     # 3. index + size check
     files = [(f'T{i:02d}.MP3', t) for i, t in enumerate(tunes, 1)]
+    index_libs, at = [], 0
+    for lib in libs:
+        index_libs.append(IndexLibrary(lib.title, at, len(lib.tunes)))
+        at += len(lib.tunes)
     index = write_index([IndexTune(t.tune_id, t.title, name, rate, CHANNELS, t.stream.total_samples,
                                    len(t.stream.audio), t.stream.delay, MP3_SAMPLES_PER_FRAME, t.markers_ms,
                                    seconds_table(t.stream), icons[t.icon],
                                    t.colour if t.colour is not None else default_colour(t.title), t.partner_id,
                                    t.artist)
-                      for name, t in files])
+                         for name, t in files], libraries=index_libs)
+    root_files = len(files) + 1
+    if root_files > (SD_ROOT_ENTRIES if to_card else ROOT_ENTRIES):
+        raise SyncError(f'{root_files} files are more than the card\'s root directory holds; sync fewer tunes')
     read_index(index)  # self-check
     total_min = sum(t.stream.total_samples for t in tunes) / rate / 60
     if to_card:
@@ -1379,7 +1589,7 @@ def main(argv=None):
     if to_card:
         image = build / 'card.img'
         image.write_bytes(fat16_image([(name, t.stream.audio) for name, t in files] + [('INDEX.BIN', index)],
-                                      clusters, spc, volume_id=zlib.crc32(index)))
+                                      clusters, spc, volume_id=zlib.crc32(index), root_entries=SD_ROOT_ENTRIES))
         part = image.stat().st_size
     else:
         image = build / 'tunes.img'
@@ -1416,18 +1626,24 @@ def main(argv=None):
         pruned, freed = 0, 0
 
     # 7. report
-    print(f'\nsync-tunes: {len(tunes)} tunes' + (f' from library "{args.library}"' if args.library else '')
-          + f' for {where} ({total_min:.1f} min, MP3 {kbps} kbps mono '
-          f'{rate / 1000:g} kHz)')
-    for name, t in files:
-        marks = ', '.join(format_time_ms(m) for m in t.markers_ms) or '-'
-        colour = t.colour if t.colour is not None else default_colour(t.title)
-        print(f'  {name}  {t.tune_id:08x}  {format_time_ms(t.stream.total_samples * 1000 // rate):>7}  '
-              f'starts: {marks:<22} {t.icon:<9} #{colour:06X}  {t.title}' + (f'  ({t.artist})' if t.artist else ''))
+    shown = ', '.join(f'"{lib.title}"' for lib in libs)
+    print(f'\nsync-tunes: {len(tunes)} tunes in {len(libs)} librar{"ies" if len(libs) > 1 else "y"} ({shown}) for {where} '
+          f'({total_min:.1f} min, MP3 {kbps} kbps mono {rate / 1000:g} kHz)')
+    names_of = {id(t): name for name, t in files}
+    for lib in libs:
+        if len(libs) > 1:
+            print(f'  {lib.title}:')
+        for t in lib.tunes:
+            marks = ', '.join(format_time_ms(m) for m in t.markers_ms) or '-'
+            colour = t.colour if t.colour is not None else default_colour(t.title)
+            print(f'  {names_of[id(t)]}  {t.tune_id:08x}  {format_time_ms(t.stream.total_samples * 1000 // rate):>7}  '
+                  f'starts: {marks:<22} {t.icon:<9} #{colour:06X}  {t.title}' + (f'  ({t.artist})' if t.artist else ''))
     if to_card:
         if card:
-            print(f'space: {mb(part)} used of the {mb(card)} card, {mb(card - part)} left '
-                  f'(~{minutes_at_bitrate(card - part, kbps) / 60:.1f} hours at {kbps} kbps)')
+            usable = min(card, FAT16_MAX_CLUSTERS * 64 * SD_SECTOR)
+            print(f'space: {mb(part)} used of the {mb(card)} card ({-(-100 * part // usable)} % of {mb(usable)} '
+                  f'usable), {mb(usable - part)} left (~{minutes_at_bitrate(usable - part, kbps) / 60:.1f} hours at '
+                  f'{kbps} kbps)')
         else:
             print(f'space: {mb(part)} needed on the SD card')
     else:
@@ -1435,31 +1651,8 @@ def main(argv=None):
               f'(~{minutes_at_bitrate(capacity - used, kbps):.0f} min at {kbps} kbps)')
     if pruned:
         print(f'cache: removed {pruned} old files from {(BUILD / "cache").relative_to(ROOT)} ({mb(freed)} freed)')
-    if new_markers:
-        print('\nmarkers: new recordings got their play starts guessed (written to markers/). On the board, tap each '
-              'speed on the ring and listen; if one starts in the wrong place: ./mark "<title>", then ./sync-tunes')
-        for t in new_markers:
-            print(f'  {", ".join(format_time_ms(m) for m in t.markers_ms):<24} {t.title}')
-    if orphans:
-        print(f'\nmarkers: no recording for: {", ".join(orphans)}')
-    if pairs:
-        print(f'\nsets: {len(pairs) - len(waiting)} of {len(pairs)} pairs ready ({rel_markers}/{SETS_FILE})')
-        for _, a, b in pairs:
-            ta, tb = by_key.get(tune_key(a)), by_key.get(tune_key(b))
-            if ta and tb:
-                na, nb = max(1, len(ta.markers_ms)), max(1, len(tb.markers_ms))
-                note = ''
-                if na != nb:
-                    pa, pb = set_plays(na, nb)
-                    note = (f'  (plays differ: {na} vs {nb}; the set uses plays '
-                            f'{", ".join(str(i + 1) for i in pa)} of {ta.title} and '
-                            f'{", ".join(str(i + 1) for i in pb)} of {tb.title})')
-                print(f'  {ta.title} + {tb.title}{note}')
-        if waiting:
-            print('sets: waiting for a recording (the name must match exactly; case and spaces don\'t matter):')
-            for a, b in waiting:
-                missing = [t for t in (a, b) if tune_key(t) not in by_key]
-                print(f'  {a} + {b}  (no recording: {", ".join(missing)})')
+    for lib in libs:
+        report_library(lib)
     return 0
 
 

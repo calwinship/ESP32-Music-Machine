@@ -38,6 +38,7 @@ static int g_checks, g_failures;
 #define FIXTURE "tests/host/fixtures/index_v2.bin"
 #define FIXTURE_V3 "tests/host/fixtures/index_v3.bin"   // same tunes, paired as a set
 #define FIXTURE_V4 "tests/host/fixtures/index_v4.bin"   // same set, the first tune with an artist
+#define FIXTURE_V5 "tests/host/fixtures/index_v5.bin"   // two libraries, images; "Clare Jig" in both
 
 static uint8_t *load(const char *path, size_t *len)
 {
@@ -483,12 +484,94 @@ static void test_text(void)
     CHECK_EQ(text_utf8(0x110000, u), 0);
 }
 
+// v5: a library table after the header, and an image name after the artist.
+static void test_v5_fixture_has_libraries(void)
+{
+    size_t len;
+    uint8_t *buf = load(FIXTURE_V5, &len);
+    tune_index_t ix;
+    CHECK_EQ(tune_index_open(&ix, buf, len), TUNE_INDEX_OK);
+    CHECK_EQ(ix.version, 5);
+    CHECK_EQ(ix.count, 3);
+    CHECK_EQ(ix.library_count, 2);
+    tune_library_t l0, l1, lx;
+    CHECK(tune_index_library(&ix, 0, &l0));
+    CHECK(tune_index_library(&ix, 1, &l1));
+    CHECK(!tune_index_library(&ix, 2, &lx));
+    CHECK_STR(l0.name, "My tunes");
+    CHECK_STR(l1.name, "Dad's tunes");
+    CHECK_EQ(l0.first, 0);
+    CHECK_EQ(l0.count, 2);
+    CHECK_EQ(l1.first, 2);
+    CHECK_EQ(l1.count, 1);
+    CHECK(l0.id != 0 && l1.id != 0 && l0.id != l1.id);
+    uint8_t li = 9;
+    CHECK(tune_index_find_library(&ix, l1.id, &li));
+    CHECK_EQ(li, 1);
+    CHECK(!tune_index_find_library(&ix, 0, &li));
+    CHECK_EQ(tune_index_library_of(&ix, 1), 0);
+    CHECK_EQ(tune_index_library_of(&ix, 2), 1);
+
+    tune_info_t a, b, c;
+    CHECK(tune_index_get(&ix, 0, &a));
+    CHECK(tune_index_get(&ix, 1, &b));
+    CHECK(tune_index_get(&ix, 2, &c));
+    CHECK_STR(a.image, "");
+    CHECK_STR(b.image, "I02.IMG");
+    CHECK_STR(c.image, "I03.IMG");
+    CHECK_STR(c.artist, "Phil Cunningham");
+    CHECK_STR(c.file_name, "T03.MP3");
+    CHECK_EQ(c.markers_ms[0], 100);
+    CHECK_EQ(a.partner_id, b.tune_id);   // the fields around the new ones still line up
+    CHECK_EQ(a.tune_id, c.tune_id);      // the same title in two libraries
+    uint16_t i = 9;
+    CHECK(tune_index_find(&ix, a.tune_id, &i));
+    CHECK_EQ(i, 0);                      // the first one ...
+    CHECK(tune_index_find_in(&ix, a.tune_id, l1.first, l1.count, &i));
+    CHECK_EQ(i, 2);                      // ... or the one in a given library
+    CHECK(!tune_index_find_in(&ix, b.tune_id, l1.first, l1.count, &i));
+
+    // Before v5: one library with every tune, no name, ID 0.
+    uint8_t *v4 = load(FIXTURE_V4, &len);
+    tune_index_t ix4;
+    CHECK_EQ(tune_index_open(&ix4, v4, len), TUNE_INDEX_OK);
+    CHECK_EQ(ix4.library_count, 1);
+    CHECK(tune_index_library(&ix4, 0, &lx));
+    CHECK_EQ(lx.first, 0);
+    CHECK_EQ(lx.count, 2);
+    CHECK_EQ(lx.id, 0);
+    CHECK_STR(lx.name, "");
+    CHECK(tune_index_get(&ix4, 0, &a));
+    CHECK_STR(a.image, "");
+    free(v4);
+
+    // Library table at 16: count at 16, the first library's count (u16) at 20 + 6.
+    size_t n5;
+    uint8_t *edit = load(FIXTURE_V5, &n5);
+    edit[20 + 6] = 3;                    // libraries no longer add up to the tunes
+    reseal(edit, n5);
+    CHECK_EQ(tune_index_open(&ix4, edit, n5), TUNE_INDEX_ERR_HEADER);
+    free(edit);
+    edit = load(FIXTURE_V5, &n5);
+    edit[16] = 0;                        // no libraries
+    reseal(edit, n5);
+    CHECK_EQ(tune_index_open(&ix4, edit, n5), TUNE_INDEX_ERR_HEADER);
+    free(edit);
+    edit = load(FIXTURE_V5, &n5);
+    edit[20 + 12] = 0;                   // a NUL in the first library's name
+    reseal(edit, n5);
+    CHECK_EQ(tune_index_open(&ix4, edit, n5), TUNE_INDEX_ERR_HEADER);
+    free(edit);
+    free(buf);
+}
+
 int main(void)
 {
     test_crc32_reference();
     test_fixture_from_python_writer();
     test_v3_fixture_has_partners();
     test_v4_fixture_has_artist();
+    test_v5_fixture_has_libraries();
     test_every_truncation_is_rejected(FIXTURE);
     test_every_truncation_is_rejected(FIXTURE_V3);
     test_every_truncation_is_rejected(FIXTURE_V4);

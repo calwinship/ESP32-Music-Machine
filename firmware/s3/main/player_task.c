@@ -93,7 +93,9 @@ static uint32_t s_fade_done = FADE_SAMPLES;
 static unsigned s_decode_errors, s_preroll_errors, s_frames;
 static uint32_t s_rate;         // output rate (all tunes must share it)
 static bool s_resume, s_resume_set;
-static uint32_t s_resume_id, s_resume_ms;
+static uint32_t s_resume_id, s_resume_ms, s_resume_lib;
+static tune_library_t s_lib;    // the chosen tune's library
+static uint8_t s_lib_i;
 static volatile uint8_t s_start_speed = SPEED_PREF_DEFAULT;   // set by the UI
 static volatile uint8_t s_autoplay = AUTOPLAY_OFF;             // set by the UI
 
@@ -136,9 +138,18 @@ bool player_tune_brief(uint16_t tune, player_tune_brief_t *out)
     out->icon = t.icon;
     out->total_ms = (uint32_t)((uint64_t)t.total_samples * 1000u / t.sample_rate);
     out->speed_count = sp.count;
+    strlcpy(out->image, t.image, sizeof(out->image));
     uint16_t b;
-    out->partner = t.partner_id && tune_index_find(&s_ix, t.partner_id, &b) ? (int16_t)b : -1;
+    tune_library_t lib;
+    tune_index_library(&s_ix, tune_index_library_of(&s_ix, tune), &lib);
+    out->partner = t.partner_id && tune_index_find_in(&s_ix, t.partner_id, lib.first, lib.count, &b) ? (int16_t)b
+                                                                                                    : -1;
     return true;
+}
+
+bool player_library(uint8_t li, tune_library_t *out)
+{
+    return s_index_ready && tune_index_library(&s_ix, li, out);
 }
 
 void player_status_get(player_status_t *out)
@@ -187,6 +198,11 @@ static void status_update(bool title)
     s_status.state = s_pl.state;
     s_status.tune = s_part_i[0];
     s_status.tune_count = s_ix.count;
+    s_status.library = s_lib_i;
+    s_status.library_count = s_ix.library_count;
+    s_status.library_id = s_lib.id;
+    s_status.lib_first = s_lib.first;
+    s_status.lib_count = s_lib.count;
     s_status.set = s_prog.is_set;
     s_status.partner = s_prog.is_set ? s_part_i[1] : 0;
     s_status.speed = sp.index;
@@ -442,6 +458,8 @@ static bool open_program(uint16_t i, bool want_set, bool resume, uint32_t resume
     }
     s_part_i[0] = i;
     s_shown_part = 0xFF;
+    s_lib_i = tune_index_library_of(&s_ix, i);
+    tune_index_library(&s_ix, s_lib_i, &s_lib);
     if (s_part[0].sample_rate != s_rate) {
         ESP_LOGE(TAG, "%s is %u Hz but the output runs at %u Hz", s_part[0].file_name,
                  (unsigned)s_part[0].sample_rate, (unsigned)s_rate);
@@ -451,7 +469,8 @@ static bool open_program(uint16_t i, bool want_set, bool resume, uint32_t resume
         return false;
     }
     uint16_t b;
-    bool set = want_set && s_part[0].partner_id && tune_index_find(&s_ix, s_part[0].partner_id, &b) &&
+    bool set = want_set && s_part[0].partner_id &&
+               tune_index_find_in(&s_ix, s_part[0].partner_id, s_lib.first, s_lib.count, &b) &&
                tune_index_get(&s_ix, b, &s_part[1]) && program_set(&s_prog, &s_part[0], &s_part[1]);
     if (set) {
         s_part_i[1] = b;
@@ -597,8 +616,8 @@ static void autoplay_advance(uint8_t mode, uint8_t section)
             player_toggle(&s_pl);   // ended -> paused by the jump -> playing
         }
     } else {
-        // Next / Shuffle: single tunes, like the Shuffle page was. One library: the whole index (until v5).
-        uint16_t next = autoplay_next_tune(mode, 0, s_ix.count, from, esp_random());
+        // Next / Shuffle: single tunes, like the Shuffle page was; within the tune's library.
+        uint16_t next = autoplay_next_tune(mode, s_lib.first, s_lib.count, from, esp_random());
         if (!open_program(next, false, false, 0, false)) {
             return;
         }
@@ -773,6 +792,12 @@ static void player_task(void *arg)
         vTaskSuspend(NULL);
     }
     ESP_LOGI(TAG, "%s: %u tunes (index v%u)", INDEX_PATH, s_ix.count, (unsigned)s_ix.version);
+    for (uint8_t i = 0; i < s_ix.library_count && s_ix.version >= 5; i++) {
+        tune_library_t l;
+        tune_index_library(&s_ix, i, &l);
+        ESP_LOGI(TAG, "library %u: \"%s\" (id %08x), tunes %u-%u", (unsigned)i + 1u, l.name, (unsigned)l.id,
+                 (unsigned)l.first + 1u, (unsigned)(l.first + l.count));
+    }
     for (int i = 0; i < 2; i++) {   // one decoder per lane, so the next tune of a set can be prepared ahead
         if (esp_mp3_dec_open(NULL, 0, &s_lane[i].dec) != ESP_AUDIO_ERR_OK) {
             status_error("decoder failed");
@@ -788,7 +813,11 @@ static void player_task(void *arg)
     player_init(&s_pl);
     s_index_ready = true;
     uint16_t tune;
-    if (s_resume && tune_index_find(&s_ix, s_resume_id, &tune)) {
+    uint8_t li;
+    tune_library_t rl;
+    bool in_lib = s_resume && tune_index_find_library(&s_ix, s_resume_lib, &li) && tune_index_library(&s_ix, li, &rl) &&
+                  tune_index_find_in(&s_ix, s_resume_id, rl.first, rl.count, &tune);
+    if (in_lib || (s_resume && tune_index_find(&s_ix, s_resume_id, &tune))) {
         ESP_LOGI(TAG, "resuming tune id %08x%s at %u ms (paused)", (unsigned)s_resume_id,
                  s_resume_set ? " as its set" : "", (unsigned)s_resume_ms);
         open_program(tune, s_resume_set, true, s_resume_ms, true);
@@ -821,9 +850,11 @@ static void player_task(void *arg)
     }
 }
 
-void player_task_start(bool resume, uint32_t resume_tune_id, uint32_t resume_ms, bool resume_set)
+void player_task_start(bool resume, uint32_t resume_library_id, uint32_t resume_tune_id, uint32_t resume_ms,
+                       bool resume_set)
 {
     s_resume = resume;
+    s_resume_lib = resume_library_id;
     s_resume_id = resume_tune_id;
     s_resume_ms = resume_ms;
     s_resume_set = resume_set;

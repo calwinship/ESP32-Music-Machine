@@ -7,10 +7,10 @@
 void settings_init(void);                                   // nvs_flash_init (erases only an unusable partition)
 int32_t settings_volume(void);                              // VOLUME_DEFAULT if unset or invalid
 void settings_save_volume(int32_t volume);
-// Where to resume: the tune, the position, and whether it was playing as its set of two (then the position is in
-// the set). False if never saved.
-bool settings_resume(uint32_t *tune_id, uint32_t *position_ms, bool *set);
-void settings_save_resume(uint32_t tune_id, uint32_t position_ms, bool set);
+// Where to resume: the tune, the position, whether it was playing as its set of two (then the position is in the
+// set), and its library (INDEX.BIN v5 ID; 0 = not known). False if never saved.
+bool settings_resume(uint32_t *tune_id, uint32_t *position_ms, bool *set, uint32_t *library_id);
+void settings_save_resume(uint32_t tune_id, uint32_t position_ms, bool set, uint32_t library_id);
 // One-byte settings (NVS keys are at most 15 characters). settings_u8 returns `fallback` if unset.
 #define SETTING_DEF_SPEED "def_speed"   // speed a chosen tune starts at: logic/prefs.h speed_pref_t
 #define SETTING_KNOB_MODE "knob_mode"   // 0 = turn seeks, hold = volume; 1 = turn sets volume, hold = seek

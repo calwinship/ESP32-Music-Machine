@@ -1703,8 +1703,10 @@ static void battery_tick(uint32_t now)   // every BATTERY_SAMPLE_MS (logic/batte
 static void resume_save(uint32_t now, const player_status_t *st)
 {
     if (st->tune_count && st->state != PLAYER_ERROR && st->state != PLAYER_IDLE &&
-        resume_should_save(&s_saver, now, st->tune_id, st->elapsed_ms, st->set, st->state == PLAYER_PLAYING)) {
-        settings_save_resume(st->tune_id, st->elapsed_ms, st->set);
+        resume_should_save(&s_saver, now, st->tune_id ^ st->library_id, st->elapsed_ms, st->set,
+                           st->state == PLAYER_PLAYING)) {
+        // (the saver only compares IDs: tune ^ library also notices the same title in another library)
+        settings_save_resume(st->tune_id, st->elapsed_ms, st->set, st->library_id);
     }
 }
 
@@ -1958,8 +1960,9 @@ void ui_start(int32_t volume)
     knob_seek_init(&s_seek);
     uint32_t id, ms;
     bool set;
-    if (settings_resume(&id, &ms, &set)) {
-        resume_saver_init(&s_saver, lv_tick_get(), id, ms, set);   // don't rewrite what NVS already holds
+    uint32_t lib;
+    if (settings_resume(&id, &ms, &set, &lib)) {
+        resume_saver_init(&s_saver, lv_tick_get(), id ^ lib, ms, set);   // don't rewrite what NVS already holds
     }
     s_start_speed = settings_u8(SETTING_DEF_SPEED, SPEED_PREF_DEFAULT) % SPEED_PREF_COUNT;
     s_knob_mode = settings_u8(SETTING_KNOB_MODE, KNOB_TURN_SEEKS) % KNOB_MODE_COUNT;

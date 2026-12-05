@@ -19,9 +19,9 @@ void app_main(void)
     settings_init();
     int32_t volume = settings_volume();
     bsp_audio_set_gain_q15(volume_gain_q15(volume));
-    uint32_t resume_id = 0, resume_ms = 0;
+    uint32_t resume_id = 0, resume_ms = 0, resume_lib = 0;
     bool resume_set = false;
-    bool resume = settings_resume(&resume_id, &resume_ms, &resume_set);
+    bool resume = settings_resume(&resume_id, &resume_ms, &resume_set, &resume_lib);
     ESP_LOGI(TAG, "volume %d; resume %s", (int)volume, resume ? (resume_set ? "point found (set)" : "point found")
                                                                : "none");
 
@@ -29,7 +29,7 @@ void app_main(void)
     if (bsp_storage_mount() != ESP_OK) {
         ESP_LOGE(TAG, "no tunes on the SD card or in flash: the player will report it");
     }
-    player_task_start(resume, resume_id, resume_ms, resume_set);
+    player_task_start(resume, resume_lib, resume_id, resume_ms, resume_set);
     ui_start(volume);
     ESP_ERROR_CHECK(bsp_knob_start());
     link_task_start();
