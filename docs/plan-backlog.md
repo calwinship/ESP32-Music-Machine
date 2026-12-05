@@ -178,10 +178,11 @@ Checked on the board: gestures; swipe left/right = next/previous tune; back the 
 up, Settings down, Audio output right); tunes and libraries side by side; Settings; auto-play; 96 px pictures; the
 one-column layout with a 40 px time; two libraries (own + scottish_tunes, now on the user's card).
 
-Changed after the board was unplugged (6ec5d9e), **not yet seen on the board**: the ring highlights the speed
+Changed after the board was unplugged (6ec5d9e), **checked on the board later the same day**: the ring highlights the speed
 playing (wider, bright; the others dimmed); auto-play has three modes (Play in order, Shuffle, Repeat speed; no Off),
 named where the speed name is; "Skip ±2 s" instead of "Seek".
 
-Still to check: 3 underruns counted right after the board restarted from the 17-minute sync (cause unknown:
-`./logs 25` at boot); the screen going dark on battery; auto-play and pictures over Bluetooth; the ESP32 sleep test
-(`./flash-esp32 --sleep-test --yes`, user's OK). Also: does Shuffle earn its place on a full library.
+Settled since: the boot underrun is the output moving to the speaker (a miscount, nothing audible); the screen goes
+dark on battery; auto-play and pictures work over Bluetooth. Left: a battery run-down test on the jack decides
+whether the ESP32 sleep is worth building (if so, first just its radio off + a slower clock while the jack is used);
+does Shuffle earn its place on a full library.
