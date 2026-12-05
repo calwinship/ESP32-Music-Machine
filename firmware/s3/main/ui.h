@@ -1,18 +1,21 @@
 // Screen and input routing (LVGL). Call ui_start() once after bsp_display_start() and player_task_start().
 //
-//                    | home (now playing)        | tune list open            | audio output page
-//   knob             | +/-2 s per click          | move to the next tune     | scroll the device list
-//   tap              | play/pause                | play the tapped tune      | buttons and rows
+//                    | home (now playing)        | tune list open            | settings / audio output
+//   knob             | +/-2 s per click (*)      | move to the next tune     | scroll the rows
+//   tap              | play/pause                | play the tapped tune      | rows and buttons
 //   double-tap       | restart the current speed | -                         | -
 //   ring (edge) tap  | play that speed from its start
-//   hold (0.4 s)     | volume mode (3 s): the knob sets volume 0-10
+//   hold (0.4 s)     | 3 s window: the knob sets the volume (*)
 //   swipe down       | open the tune list        | (scrolls the list)        | -
+//   swipe up         | open settings             | -                         | -
 //   swipe right      | -                         | back (follows the finger) | back (follows the finger)
+// (*) Settings "Turn knob: Volume" swaps these: turning sets the volume, the hold window seeks.
 // Home touches are classified by logic/touch_gesture.h (decided on release; a drag is never a tap) and logged
-// ("touch: ..."). Tune list: the centred tune is shown big (icon, title, sub line); after the tunes come the menu
-// pages (menu-colour ring and icons): "Shuffle" and "Audio output" (Jack | Bluetooth, remembered devices, + Add
-// device; a Back button). It closes after a tap on a tune, a swipe right, or LIST_IDLE_MS without input; a tap that
-// stops a moving list only stops it.
+// ("touch: ..."). Tune list: the centred tune is shown big (icon, title, sub line); after the tunes comes the menu
+// page "Shuffle". It closes after a tap on a tune, a swipe right, or LIST_IDLE_MS without input; a tap that stops a
+// moving list only stops it. Settings (logic/prefs.h, NVS via settings.h): Audio (opens the Audio output page: Jack |
+// Bluetooth, remembered devices, + Add device), Start speed (every tune chosen starts there), Turn knob, Brightness,
+// Storage used, firmware version.
 // Ring: the whole tune, one segment per speed (slow teal, medium amber, fast coral), played part bright.
 // Under the time: the current speed's name in its colour. Pause bars at the top while paused.
 // Background pure black; the tune's colour is only on its icon.

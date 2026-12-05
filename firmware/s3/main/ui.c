@@ -7,6 +7,7 @@
 
 #include "bsp/bsp.h"
 #include "esp32_link.h"
+#include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -15,6 +16,7 @@
 #include "logic/controls.h"
 #include "logic/list_wrap.h"
 #include "logic/look.h"
+#include "logic/prefs.h"
 #include "logic/swipe_back.h"
 #include "logic/touch_gesture.h"
 #include "player_task.h"
@@ -100,11 +102,10 @@ static lv_obj_t **s_rows;           // the real pages (the column also holds two
 static player_tune_brief_t *s_briefs;
 static bool *s_list_set;            // per tune: Set chosen on its page (only for tunes with a partner)
 static uint16_t s_list_playing;     // the tune playing when the list was opened
-// Rows 0..s_tune_rows-1 are tunes, then the menu pages: Shuffle, Audio output.
+// Rows 0..s_tune_rows-1 are tunes, then the menu page: Shuffle.
 static uint16_t s_tune_rows;
 #define ROW_SHUFFLE  (s_tune_rows)
-#define ROW_SPEAKER  (s_tune_rows + 1u)
-#define MENU_ROWS    2u
+#define MENU_ROWS    1u
 static uint16_t s_row_count;
 static int32_t s_spot_row = -1;     // page the list ring was last drawn for
 static bool s_list_open;
@@ -142,7 +143,8 @@ static bool s_volume_dirty;
 static uint32_t s_volume_changed_ms;
 static touch_gesture_t s_tg;         // home screen touches (logic/touch_gesture.h)
 static bool s_tg_skip;              // the touch now held began on another page: ignore it until released
-static swipe_back_t s_page_swipe;   // tune list: swipe right to go back
+static swipe_back_t s_page_swipe;   // tune list, settings: swipe right to go back
+static uint8_t s_start_speed = SPEED_PREF_DEFAULT, s_knob_mode, s_bright = BRIGHT_DEFAULT;   // settings (NVS)
 static player_status_t s_shown;
 static bool s_revealed;
 static uint32_t s_start_ms;
@@ -761,11 +763,186 @@ static void spk_build(void)
     lv_obj_add_flag(s_spk, LV_OBJ_FLAG_HIDDEN);
 }
 
+// ---- Settings page ----------------------------------------------------------------------------------------------
+// Swipe up from home. Menu colour, like the Audio output page. Rows (tap: open it / next value): Audio output (opens
+// its page on top), Start speed, Turn knob, Brightness, then Storage (read-only) and a footer with the space in MB
+// and the firmware version. The knob scrolls the rows; swipe right goes back; it closes after LIST_IDLE_MS untouched.
+enum { SET_AUDIO, SET_SPEED, SET_KNOB, SET_BRIGHT, SET_STORAGE, SET_ROWS };
+static lv_obj_t *s_set, *s_set_list, *s_set_val[SET_ROWS], *s_set_foot;
+static bool s_set_open;
+static uint32_t s_set_input_ms;
+static int32_t s_set_knob_row;
+
+static void set_refresh(void)
+{
+    esp32_speaker_info_t in;
+    esp32_link_speaker_info(&in);
+    char name[CHIP_LINK_NAME_MAX + 24];
+    if (!in.link_up || !(in.flags & CHIP_LINK_FLAG_ON)) {
+        lv_label_set_text(s_set_val[SET_AUDIO], "Jack");
+    } else if ((in.flags & CHIP_LINK_FLAG_HAS_SPEAKER) && in.have_current) {
+        spk_name_text(&in.current, name, sizeof name);
+        lv_label_set_text(s_set_val[SET_AUDIO], name);
+    } else {
+        lv_label_set_text(s_set_val[SET_AUDIO], "Bluetooth");
+    }
+    lv_label_set_text(s_set_val[SET_SPEED], speed_pref_name(s_start_speed));
+    lv_label_set_text(s_set_val[SET_KNOB], s_knob_mode == KNOB_TURN_VOLUME ? "Volume" : "Seek");
+    lv_label_set_text_fmt(s_set_val[SET_BRIGHT], "%u %%", (unsigned)bright_percent(s_bright));
+}
+
+// Storage used and the footer: measured each time the page opens (the volume is read-only, so it can't change
+// while the board runs, but it is cheap).
+static void set_storage(void)
+{
+    uint64_t used, cap;
+    const esp_app_desc_t *app = esp_app_get_description();
+    if (!bsp_storage_usage(&used, &cap)) {
+        lv_label_set_text(s_set_val[SET_STORAGE], "-");
+        lv_label_set_text_fmt(s_set_foot, "No tunes" SEP "firmware %s", app->version);
+        return;
+    }
+    bool sd = bsp_storage_source() == BSP_STORAGE_SD;
+    uint64_t usable = storage_usable_bytes(sd, cap);
+    unsigned pct = storage_used_percent(used, usable);
+    lv_label_set_text_fmt(s_set_val[SET_STORAGE], "%u %%", pct);
+    lv_label_set_text_fmt(s_set_foot, "%u of %u MB on the %s" SEP "firmware %s", (unsigned)(used >> 20),
+                          (unsigned)(usable >> 20), sd ? "SD card" : "board", app->version);
+    ESP_LOGI(TAG, "storage: %u of %u MB used (%u %%; %s, %u MB)", (unsigned)(used >> 20), (unsigned)(usable >> 20),
+             pct, sd ? "SD card" : "flash partition", (unsigned)(cap >> 20));
+}
+
+static void set_close(const char *why)
+{
+    if (!s_set_open) {
+        return;
+    }
+    s_set_open = false;
+    slide(s_set, false);
+    ESP_LOGI(TAG, "settings closed (%s)", why);
+}
+
+static void set_open(void)
+{
+    s_set_knob_row = 0;
+    lv_obj_scroll_to_y(s_set_list, 0, LV_ANIM_OFF);
+    set_refresh();
+    set_storage();
+    swipe_back_init(&s_page_swipe);
+    lv_obj_set_pos(s_set, 0, 0);
+    lv_obj_clear_flag(s_set, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_set);
+    slide_from(s_set, true, FROM_BOTTOM);
+    s_set_open = true;
+    s_set_input_ms = lv_tick_get();
+    ESP_LOGI(TAG, "settings open");
+}
+
+static void set_row_event(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_set_open || s_spk_open) {
+        return;
+    }
+    s_set_input_ms = lv_tick_get();
+    switch ((int)(uintptr_t)lv_event_get_user_data(e)) {
+    case SET_AUDIO:
+        spk_open();
+        return;
+    case SET_SPEED:
+        s_start_speed = (uint8_t)((s_start_speed + 1u) % SPEED_PREF_COUNT);
+        settings_save_u8(SETTING_DEF_SPEED, s_start_speed);
+        player_task_set_start_speed(s_start_speed);
+        ESP_LOGI(TAG, "start speed: %s", speed_pref_name(s_start_speed));
+        break;
+    case SET_KNOB:
+        s_knob_mode = (uint8_t)((s_knob_mode + 1u) % KNOB_MODE_COUNT);
+        settings_save_u8(SETTING_KNOB_MODE, s_knob_mode);
+        ESP_LOGI(TAG, "knob: turn = %s", s_knob_mode == KNOB_TURN_VOLUME ? "volume, hold = seek" : "seek, hold = volume");
+        break;
+    case SET_BRIGHT:
+        s_bright = (uint8_t)((s_bright + 1u) % BRIGHT_LEVELS);
+        settings_save_u8(SETTING_BRIGHT, s_bright);
+        bsp_backlight_set(bright_duty(s_bright));
+        ESP_LOGI(TAG, "brightness %u %%", (unsigned)bright_percent(s_bright));
+        break;
+    default:
+        return;
+    }
+    set_refresh();
+}
+
+static void set_knob(int32_t delta)
+{
+    int32_t max_rows = (lv_obj_get_scroll_y(s_set_list) + lv_obj_get_scroll_bottom(s_set_list)) / SPK_PITCH;
+    int32_t row = s_set_knob_row + delta;
+    s_set_knob_row = row < 0 ? 0 : row > max_rows ? max_rows : row;
+    lv_obj_scroll_to_y(s_set_list, s_set_knob_row * SPK_PITCH, LV_ANIM_ON);
+}
+
+// A row: its name on the left, its value on the right (in the menu colour: what a tap changes).
+static lv_obj_t *set_row(lv_obj_t *list, int id, const char *name)
+{
+    lv_obj_t *r = spk_box(list, SPK_ROW_W, SPK_ROW_H, false, set_row_event, (void *)(uintptr_t)id);
+    if (id == SET_STORAGE) {
+        lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);   // information only
+    }
+    lv_obj_t *n = lv_label_create(r);
+    lv_obj_set_style_text_font(n, UI_FONT_TEXT, 0);
+    lv_obj_set_style_text_color(n, COL_TEXT, 0);
+    lv_label_set_text(n, name);
+    lv_obj_align(n, LV_ALIGN_LEFT_MID, 22, 0);
+    lv_obj_t *v = lv_label_create(r);
+    lv_obj_set_style_text_font(v, UI_FONT_TEXT, 0);
+    lv_obj_set_style_text_color(v, id == SET_STORAGE ? COL_DIM : COL_SETTINGS, 0);
+    lv_obj_set_width(v, 100);
+    lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_text(v, "");
+    lv_obj_align(v, LV_ALIGN_RIGHT_MID, -20, 0);
+    s_set_val[id] = v;
+    return r;
+}
+
+static void set_build(void)
+{
+    s_set = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(s_set);
+    lv_obj_set_size(s_set, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_set_style_radius(s_set, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_set, COL_BG, 0);
+    lv_obj_set_style_bg_opa(s_set, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s_set, LV_OBJ_FLAG_SCROLLABLE);
+    lv_label_set_text(label(s_set, UI_FONT_TEXT, COL_SETTINGS, -132), "Settings");
+    s_set_list = lv_obj_create(s_set);   // like spk_list, but on this page: -104..170, scrolls up out of the bottom
+    lv_obj_remove_style_all(s_set_list);
+    lv_obj_set_size(s_set_list, SPK_ROW_W + 4, 274);
+    lv_obj_align(s_set_list, LV_ALIGN_CENTER, 0, 33);
+    lv_obj_set_flex_flow(s_set_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_set_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(s_set_list, SPK_PITCH - SPK_ROW_H, 0);
+    lv_obj_set_style_pad_bottom(s_set_list, 90, 0);   // the last rows can scroll up into the wide part
+    lv_obj_set_scroll_dir(s_set_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_set_list, LV_SCROLLBAR_MODE_OFF);
+    set_row(s_set_list, SET_AUDIO, "Audio");
+    set_row(s_set_list, SET_SPEED, "Start speed");
+    set_row(s_set_list, SET_KNOB, "Turn knob");
+    set_row(s_set_list, SET_BRIGHT, "Brightness");
+    set_row(s_set_list, SET_STORAGE, "Storage");
+    s_set_foot = lv_label_create(s_set_list);
+    lv_obj_set_style_text_font(s_set_foot, UI_FONT_SMALL, 0);
+    lv_obj_set_style_text_color(s_set_foot, COL_HINT, 0);
+    lv_obj_set_width(s_set_foot, SPK_ROW_W);
+    lv_label_set_long_mode(s_set_foot, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_set_foot, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(s_set_foot, "");
+    lv_obj_add_flag(s_set, LV_OBJ_FLAG_HIDDEN);
+}
+
 // ---- tune list ----------------------------------------------------------------------------------------------
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
 // or turn the knob to move; the ring shows where you are in the list (accent on tunes, menu colour on the menu pages). After the
-// tunes, the menu pages: Shuffle, Audio output. The list is endless: after Audio output comes the first
+// tunes, the menu page Shuffle. The list is endless: after Shuffle comes the first
 // tune again, both ways (logic/list_wrap.h: a copy of the last page sits above the first, and of the first below
 // the last).
 static void list_restyle(void)
@@ -836,13 +1013,6 @@ static lv_obj_t *list_page(uint16_t i)
         lv_label_set_text(label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y), "a random tune");
         return page;
     }
-    if (i == ROW_SPEAKER) {   // Audio output: a speaker symbol where a tune's icon goes
-        lv_label_set_text(label(page, &lv_font_montserrat_48, COL_SETTINGS, ICON_Y), LV_SYMBOL_VOLUME_MAX);
-        lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "Audio output");
-        lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y);
-        lv_obj_set_user_data(sub, (void *)2);   // marks the line list_open rewrites (where the sound goes)
-        return page;
-    }
     const player_tune_brief_t *b = &s_briefs[i];
 #if UI_HAVE_ICONS
     lv_color_t c = lv_color_hex(b->colour);   // the tune's colour is on its icon only
@@ -894,7 +1064,7 @@ static bool list_build(uint16_t tunes)
         return false;
     }
     s_tune_rows = tunes;
-    s_row_count = (uint16_t)(tunes + MENU_ROWS);   // + Shuffle, Audio output
+    s_row_count = (uint16_t)(tunes + MENU_ROWS);   // + Shuffle
     for (uint16_t i = 0; i < tunes; i++) {   // cache: tune_index_get walks the index from the start each time
         if (!player_tune_brief(i, &s_briefs[i])) {
             strlcpy(s_briefs[i].title, "?", sizeof(s_briefs[i].title));
@@ -948,29 +1118,6 @@ static void list_mark_pages(void)
     }
 }
 
-// Audio output's sub line in the list: "Headphone jack", "J33 · Playing", ...
-static void list_mark_speaker(void)
-{
-    lv_obj_t *page = s_rows[ROW_SPEAKER];
-    for (uint32_t k = 0; k < lv_obj_get_child_cnt(page); k++) {
-        lv_obj_t *ch = lv_obj_get_child(page, (int32_t)k);
-        if (lv_obj_get_user_data(ch) != (void *)2) {
-            continue;
-        }
-        esp32_speaker_info_t in;
-        esp32_link_speaker_info(&in);
-        if (!in.link_up || !(in.flags & CHIP_LINK_FLAG_ON)) {
-            lv_label_set_text(ch, "Headphone jack");
-        } else if ((in.flags & CHIP_LINK_FLAG_HAS_SPEAKER) && in.have_current) {
-            char name[CHIP_LINK_NAME_MAX + 24];
-            spk_name_text(&in.current, name, sizeof name);
-            lv_label_set_text_fmt(ch, "%s" SEP "%s", name, spk_state_text(&in));
-        } else {
-            lv_label_set_text(ch, "Bluetooth" SEP "no device");
-        }
-    }
-}
-
 static void list_open(void)
 {
     player_status_t st;
@@ -988,7 +1135,6 @@ static void list_open(void)
         s_list_set[st.tune] = st.set;                             // ...except the tune playing: how it plays now
     }
     list_mark_pages();
-    list_mark_speaker();
     lv_obj_set_pos(s_list, 0, 0);
     lv_obj_clear_flag(s_list, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(s_list);
@@ -1034,11 +1180,6 @@ static void row_event(lv_event_t *e)
                 player_task_select_tune(pick, false);   // shuffle plays single tunes
             }
             list_close("shuffle", false);
-            return;
-        }
-        if (i == ROW_SPEAKER) {
-            list_close("audio output chosen", false);
-            spk_open();
             return;
         }
         player_status_t st;
@@ -1281,14 +1422,17 @@ static void home_touch_poll(uint32_t now)
     case TG_TAP:
         home_tap(s_tg.x0, s_tg.y0);
         break;
-    case TG_LONG:
+    case TG_LONG:   // the hold window (3 s): the knob does what turning doesn't (logic/prefs.h knob_mode_t)
         volume_mode_enter(&s_vol_mode, now);
-        ESP_LOGI(TAG, "volume mode (volume %d): turn the knob", (int)s_volume);
+        ESP_LOGI(TAG, "hold: turn the knob to %s for 3 s", s_knob_mode == KNOB_TURN_VOLUME ? "seek" : "set the volume");
         break;
     case TG_SWIPE_DOWN:
         list_open();
         break;
-    default:   // swipe up, left, right: nothing yet; cancel: nothing
+    case TG_SWIPE_UP:
+        set_open();
+        break;
+    default:   // swipe left, right: nothing; cancel: nothing
         break;
     }
 }
@@ -1397,7 +1541,7 @@ static void controls_poll(lv_timer_t *t)
     if (tap_detector_poll(&s_taps, now) == TAP_SINGLE) {
         player_task_tap();
     }
-    if (s_spk_open || s_list_open) {   // a page is open: home sees no touches until one that starts there
+    if (s_spk_open || s_list_open || s_set_open) {   // a page is open: home sees no touches until one that starts there
         touch_gesture_init(&s_tg);
         s_tg_skip = true;
     } else {
@@ -1407,6 +1551,23 @@ static void controls_poll(lv_timer_t *t)
         spk_swipe_poll(now);
         if (delta) {
             spk_knob(delta);
+        }
+        s_set_input_ms = now;   // settings under it stays open
+    } else if (s_set_open) {
+        if (page_swipe_poll(s_set, now)) {
+            s_set_open = false;
+            ESP_LOGI(TAG, "settings closed (swipe right)");
+        }
+        if (delta) {
+            set_knob(delta);
+            s_set_input_ms = now;
+        }
+        lv_indev_t *indev = lv_indev_get_next(NULL);
+        if (indev && indev->proc.state == LV_INDEV_STATE_PRESSED) {
+            s_set_input_ms = now;
+        }
+        if (now - s_set_input_ms >= LIST_IDLE_MS) {
+            set_close("idle");
         }
     } else if (s_list_open) {
         if (page_swipe_poll(s_list, now)) {
@@ -1421,7 +1582,11 @@ static void controls_poll(lv_timer_t *t)
         if (now - s_list_input_ms >= LIST_IDLE_MS) {
             list_close("idle", true);
         }
-    } else if (volume_mode_active(&s_vol_mode, now)) {
+    } else if (volume_mode_active(&s_vol_mode, now) != (s_knob_mode == KNOB_TURN_VOLUME)) {
+        // volume: turning in knob mode "volume", or during the hold window in knob mode "seek"
+        if (delta && s_knob_mode == KNOB_TURN_SEEKS) {
+            volume_mode_touch(&s_vol_mode, now);
+        }
         if (delta) {
             int32_t v = volume_apply(s_volume, delta);
             volume_mode_touch(&s_vol_mode, now);
@@ -1434,6 +1599,9 @@ static void controls_poll(lv_timer_t *t)
             }
         }
     } else {
+        if (delta && s_knob_mode == KNOB_TURN_VOLUME) {
+            volume_mode_touch(&s_vol_mode, now);   // seeking in the hold window keeps it open
+        }
         knob_seek_add(&s_seek, delta, now);
     }
     int32_t clicks;
@@ -1539,13 +1707,22 @@ static void ui_refresh(lv_timer_t *t)
     timeline_show(st.speed, st.elapsed_ms);
 
     // The line under the time: the current speed's name in its colour, or the volume while setting it.
-    bool vol = volume_mode_active(&s_vol_mode, now);
-    int32_t volume_shown = vol ? s_volume : -1;
+    // Knob mode "seek": "Volume n" during the hold window. Knob mode "volume": "Volume n" for VOLUME_MODE_MS after
+    // a change, and "Seek" during the hold window.
+    bool hold = volume_mode_active(&s_vol_mode, now);
+    bool vol = s_knob_mode == KNOB_TURN_VOLUME
+                   ? !hold && s_volume_changed_ms && now - s_volume_changed_ms < VOLUME_MODE_MS
+                   : hold;
+    bool seek_hint = s_knob_mode == KNOB_TURN_VOLUME && hold;
+    int32_t volume_shown = vol ? s_volume : seek_hint ? -3 : -1;
     if (volume_shown != shown_volume || speed_changed) {
         shown_volume = volume_shown;
         if (vol) {
             lv_obj_set_style_text_color(s_sub, COL_VOLUME, 0);
             lv_label_set_text_fmt(s_sub, "Volume %d", (int)s_volume);
+        } else if (seek_hint) {
+            lv_obj_set_style_text_color(s_sub, COL_VOLUME, 0);
+            lv_label_set_text(s_sub, "Turn to seek");
         } else {
             const char *name = speed_name(st.speed, st.speed_count);
             lv_obj_set_style_text_color(s_sub, speed_colour(st.speed, st.speed_count), 0);
@@ -1562,6 +1739,9 @@ static void ui_refresh(lv_timer_t *t)
     if (s_spk_open) {
         spk_refresh();
     }
+    if (s_set_open) {
+        set_refresh();
+    }
 
     static uint32_t battery_ms;
     static bool battery_once;
@@ -1576,7 +1756,7 @@ static void ui_refresh(lv_timer_t *t)
     if (!s_revealed && ((st.state != PLAYER_IDLE && st.title[0]) || now - s_start_ms >= REVEAL_TIMEOUT_MS)) {
         s_revealed = true;
         lv_refr_now(NULL);
-        bsp_backlight_fade_in(FADE_IN_MS);
+        bsp_backlight_fade_in(FADE_IN_MS, bright_duty(s_bright));
         ESP_LOGI(TAG, "screen on at %u ms after boot (%s)", (unsigned)esp_log_timestamp(),
                  st.state != PLAYER_IDLE ? "tune shown" : "timeout");
         title_check_fit(st.tune_count);
@@ -1715,6 +1895,12 @@ void ui_start(int32_t volume)
     if (settings_resume(&id, &ms, &set)) {
         resume_saver_init(&s_saver, lv_tick_get(), id, ms, set);   // don't rewrite what NVS already holds
     }
+    s_start_speed = settings_u8(SETTING_DEF_SPEED, SPEED_PREF_DEFAULT) % SPEED_PREF_COUNT;
+    s_knob_mode = settings_u8(SETTING_KNOB_MODE, KNOB_TURN_SEEKS) % KNOB_MODE_COUNT;
+    s_bright = settings_u8(SETTING_BRIGHT, BRIGHT_DEFAULT) % BRIGHT_LEVELS;
+    player_task_set_start_speed(s_start_speed);
+    ESP_LOGI(TAG, "settings: start speed %s, knob turn = %s, brightness %u %%", speed_pref_name(s_start_speed),
+             s_knob_mode == KNOB_TURN_VOLUME ? "volume" : "seek", (unsigned)bright_percent(s_bright));
     if (!bsp_display_lock(-1)) {
         return;
     }
@@ -1738,6 +1924,7 @@ void ui_start(int32_t volume)
     s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, SUB_Y);
 
     build_list();
+    set_build();
     spk_build();
 
     lv_timer_t *refresh = lv_timer_create(ui_refresh, UI_REFRESH_MS, NULL);
@@ -1763,7 +1950,7 @@ void ui_sync_start(void)
     s_sync_pct = label(scr, UI_FONT_TEXT, COL_TEXT, 10);
     lv_label_set_text(label(scr, UI_FONT_SMALL, COL_DIM, 60), "Keep the cable plugged in");
     bsp_display_unlock();
-    bsp_backlight_fade_in(FADE_IN_MS);
+    bsp_backlight_fade_in(FADE_IN_MS, 255);
 }
 
 void ui_sync_progress(int percent)

@@ -33,11 +33,13 @@ typedef struct {
 // still exists; otherwise play the first tune from its first marker.
 void player_task_start(bool resume, uint32_t resume_tune_id, uint32_t resume_ms, bool resume_set);
 // All safe from any task (e.g. LVGL callbacks). Commands are dropped if the queue is full.
-void player_task_tap(void);                     // play/pause; after the end: restart from the first marker
+void player_task_tap(void);                     // play/pause; after the end: restart at the start speed
 void player_task_restart_speed(void);           // play the current speed from its start
 void player_task_play_speed(uint8_t index);     // play this speed (0 = slowest) from its start
 void player_task_seek(int32_t clicks);          // +/- SEEK_STEP_MS per click (logic/controls.h)
-void player_task_select_tune(uint16_t tune, bool set);   // play this tune (set: then its partner) from the start
+void player_task_select_tune(uint16_t tune, bool set);   // play this tune (set: then its partner) at the start speed
+// The speed every chosen tune starts at (logic/prefs.h speed_pref_t); takes effect from the next tune chosen.
+void player_task_set_start_speed(uint8_t pref);
 void player_status_get(player_status_t *out);   // consistent snapshot
 // Tune list for the UI (valid once tune_count in the status is > 0; the index never changes after that).
 typedef struct {

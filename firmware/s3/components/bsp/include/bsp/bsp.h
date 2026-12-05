@@ -21,8 +21,8 @@ void bsp_display_unlock(void);
 
 // Backlight PWM duty 0 (off) .. 255 (full). bsp_display_start leaves it off.
 void bsp_backlight_set(uint8_t duty);
-// Ramp the backlight from off to full over about `ms` (non-blocking).
-void bsp_backlight_fade_in(uint32_t ms);
+// Ramp the backlight from off to `duty` (255 = full) over about `ms` (non-blocking).
+void bsp_backlight_fade_in(uint32_t ms, uint8_t duty);
 
 // Supply voltage on BATT_ADC (the "5V" net), in mV, averaged over a few reads; 0 if the ADC failed.
 // bsp_battery_init is called by the first read.
@@ -60,6 +60,9 @@ esp_err_t bsp_storage_mount(void);
 bsp_storage_source_t bsp_storage_source(void);
 // Sectors (512 B) of the SD card seen by bsp_storage_mount, 0 if none answered.
 uint32_t bsp_storage_card_sectors(void);
+// Bytes the mounted tunes volume uses (its size minus its free space) and the size of what holds it: the SD card, or
+// the `tunes` partition. False if nothing is mounted.
+bool bsp_storage_usage(uint64_t *used, uint64_t *capacity);
 
 // ---- SD card, raw (sync mode only: never together with bsp_storage_mount) ---------------------------------------
 #define BSP_SD_MAX_SECTORS 64

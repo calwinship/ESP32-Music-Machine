@@ -12,9 +12,9 @@ void settings_save_volume(int32_t volume);
 bool settings_resume(uint32_t *tune_id, uint32_t *position_ms, bool *set);
 void settings_save_resume(uint32_t tune_id, uint32_t position_ms, bool set);
 // One-byte settings (NVS keys are at most 15 characters). settings_u8 returns `fallback` if unset.
-#define SETTING_DEF_SPEED "def_speed"   // speed a chosen tune starts at: logic/autoplay.h SPEED_PREF_*
+#define SETTING_DEF_SPEED "def_speed"   // speed a chosen tune starts at: logic/prefs.h speed_pref_t
 #define SETTING_KNOB_MODE "knob_mode"   // 0 = turn seeks, hold = volume; 1 = turn sets volume, hold = seek
-#define SETTING_BRIGHT    "bright"      // backlight level, logic/screen.h
-#define SETTING_AUTOPLAY  "autoplay"    // logic/autoplay.h autoplay_mode_t
+#define SETTING_BRIGHT    "bright"      // backlight level 0..BRIGHT_LEVELS-1, logic/prefs.h
+#define SETTING_AUTOPLAY  "autoplay"    // logic/prefs.h autoplay_mode_t
 uint8_t settings_u8(const char *key, uint8_t fallback);
 void settings_save_u8(const char *key, uint8_t value);

@@ -9,6 +9,7 @@
 #include "bsp_sd_priv.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 
@@ -75,4 +76,21 @@ bsp_storage_source_t bsp_storage_source(void)
 uint32_t bsp_storage_card_sectors(void)
 {
     return s_card_sectors;
+}
+
+bool bsp_storage_usage(uint64_t *used, uint64_t *capacity)
+{
+    uint64_t total = 0, free_bytes = 0;
+    if (s_source == BSP_STORAGE_NONE || esp_vfs_fat_info(BSP_TUNES_PATH, &total, &free_bytes) != ESP_OK) {
+        return false;
+    }
+    *used = total > free_bytes ? total - free_bytes : 0;
+    if (s_source == BSP_STORAGE_SD) {
+        *capacity = (uint64_t)s_card_sectors * 512u;
+    } else {
+        const esp_partition_t *p =
+            esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, TUNES_PARTITION);
+        *capacity = p ? p->size : total;
+    }
+    return true;
 }

@@ -69,24 +69,26 @@ void bsp_backlight_set(uint8_t duty)
 #define FADE_STEPS 12
 static esp_timer_handle_t s_fade_timer;
 static int s_fade_step;
+static uint8_t s_fade_to = 255;
 
 static void fade_cb(void *arg)
 {
     (void)arg;
     s_fade_step++;
-    uint32_t duty = 255u * (uint32_t)(s_fade_step * s_fade_step) / (FADE_STEPS * FADE_STEPS);
+    uint32_t duty = s_fade_to * (uint32_t)(s_fade_step * s_fade_step) / (FADE_STEPS * FADE_STEPS);
     bsp_backlight_set((uint8_t)duty);
     if (s_fade_step >= FADE_STEPS) {
         esp_timer_stop(s_fade_timer);
     }
 }
 
-void bsp_backlight_fade_in(uint32_t ms)
+void bsp_backlight_fade_in(uint32_t ms, uint8_t duty)
 {
+    s_fade_to = duty;
     if (!s_fade_timer) {
         const esp_timer_create_args_t args = {.callback = fade_cb, .name = "bl_fade"};
         if (esp_timer_create(&args, &s_fade_timer) != ESP_OK) {
-            bsp_backlight_set(255);
+            bsp_backlight_set(duty);
             return;
         }
     }
@@ -94,7 +96,7 @@ void bsp_backlight_fade_in(uint32_t ms)
     s_fade_step = 0;
     uint64_t period_us = (uint64_t)ms * 1000u / FADE_STEPS;
     if (esp_timer_start_periodic(s_fade_timer, period_us ? period_us : 1000u) != ESP_OK) {
-        bsp_backlight_set(255);
+        bsp_backlight_set(duty);
     }
 }
 

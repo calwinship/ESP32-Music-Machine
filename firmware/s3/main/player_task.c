@@ -28,6 +28,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "logic/controls.h"
+#include "logic/prefs.h"
 #include "logic/program.h"
 
 static const char *TAG = "player";
@@ -92,6 +93,7 @@ static unsigned s_decode_errors, s_preroll_errors, s_frames;
 static uint32_t s_rate;         // output rate (all tunes must share it)
 static bool s_resume, s_resume_set;
 static uint32_t s_resume_id, s_resume_ms;
+static volatile uint8_t s_start_speed = SPEED_PREF_DEFAULT;   // set by the UI
 
 // ---- commands and status ------------------------------------------------------------------------------------
 static void send(cmd_type_t type, int32_t arg)
@@ -107,6 +109,13 @@ void player_task_restart_speed(void) { send(CMD_RESTART_SPEED, 0); }
 void player_task_play_speed(uint8_t index) { send(CMD_SPEED, index); }
 void player_task_seek(int32_t clicks) { send(CMD_SEEK, clicks); }
 void player_task_select_tune(uint16_t tune, bool set) { send(CMD_SELECT, tune | (set ? SELECT_SET : 0)); }
+void player_task_set_start_speed(uint8_t pref) { s_start_speed = pref; }
+
+// Where a newly chosen tune (or set) starts: the start of the start speed's section (logic/prefs.h).
+static uint32_t start_sample(void)
+{
+    return program_play_start(&s_prog, speed_pref_section(s_start_speed, s_prog.section_count));
+}
 
 static volatile bool s_index_ready;
 
@@ -419,8 +428,8 @@ static const char *plays_text(const uint8_t *plays, uint8_t n, char *buf, size_t
     return buf;
 }
 
-// Open tune i (as its set with its partner if want_set and it has one), playing or paused. Starts at the first
-// play, or (resume) at the saved position resume_ms.
+// Open tune i (as its set with its partner if want_set and it has one), playing or paused. Starts at the start
+// speed (start_sample), or (resume) at the saved position resume_ms.
 static bool open_program(uint16_t i, bool want_set, bool resume, uint32_t resume_ms, bool paused)
 {
     char path[48], a[24];
@@ -462,7 +471,7 @@ static bool open_program(uint16_t i, bool want_set, bool resume, uint32_t resume
     }
     player_start(&s_pl, s_rate, s_prog.total, 0);
     s_decode_errors = s_preroll_errors = s_frames = 0;
-    uint32_t start = resume ? program_resume_sample(&s_prog, resume_ms, s_rate) : program_play_start(&s_prog, 0);
+    uint32_t start = resume ? program_resume_sample(&s_prog, resume_ms, s_rate) : start_sample();
     if (!jump_to(start)) {
         status_update(true);
         return false;
@@ -565,7 +574,7 @@ static void handle(const cmd_t *c)
     switch (c->type) {
     case CMD_TAP:
         if (s_pl.state == PLAYER_ENDED) {
-            jump_to(program_play_start(&s_prog, 0));   // -> paused at the first play
+            jump_to(start_sample());                   // -> paused at the start speed
             player_toggle(&s_pl);                      // -> playing
             s_fade_done = 0;
             ESP_LOGI(TAG, "restart from %s (tap)", log_time(a, sizeof(a), tune_ms(s_pl.position)));
