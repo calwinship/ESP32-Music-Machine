@@ -40,6 +40,9 @@ void player_task_seek(int32_t clicks);          // +/- SEEK_STEP_MS per click (l
 void player_task_select_tune(uint16_t tune, bool set);   // play this tune (set: then its partner) at the start speed
 // The speed every chosen tune starts at (logic/prefs.h speed_pref_t); takes effect from the next tune chosen.
 void player_task_set_start_speed(uint8_t pref);
+// Auto-play (logic/prefs.h autoplay_mode_t): when it is not Off, the end of the speed playing starts the next tune
+// (list order or shuffled) at the start speed, or the same speed again, after a 300 ms pause. Takes effect at once.
+void player_task_set_autoplay(uint8_t mode);
 void player_status_get(player_status_t *out);   // consistent snapshot
 // Tune list for the UI (valid once tune_count in the status is > 0; the index never changes after that).
 typedef struct {

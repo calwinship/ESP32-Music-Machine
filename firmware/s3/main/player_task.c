@@ -23,6 +23,7 @@
 #include "decoder/impl/esp_mp3_dec.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -94,6 +95,7 @@ static uint32_t s_rate;         // output rate (all tunes must share it)
 static bool s_resume, s_resume_set;
 static uint32_t s_resume_id, s_resume_ms;
 static volatile uint8_t s_start_speed = SPEED_PREF_DEFAULT;   // set by the UI
+static volatile uint8_t s_autoplay = AUTOPLAY_OFF;             // set by the UI
 
 // ---- commands and status ------------------------------------------------------------------------------------
 static void send(cmd_type_t type, int32_t arg)
@@ -110,6 +112,7 @@ void player_task_play_speed(uint8_t index) { send(CMD_SPEED, index); }
 void player_task_seek(int32_t clicks) { send(CMD_SEEK, clicks); }
 void player_task_select_tune(uint16_t tune, bool set) { send(CMD_SELECT, tune | (set ? SELECT_SET : 0)); }
 void player_task_set_start_speed(uint8_t pref) { s_start_speed = pref; }
+void player_task_set_autoplay(uint8_t mode) { s_autoplay = mode < AUTOPLAY_COUNT ? mode : AUTOPLAY_OFF; }
 
 // Where a newly chosen tune (or set) starts: the start of the start speed's section (logic/prefs.h).
 static uint32_t start_sample(void)
@@ -568,6 +571,44 @@ static void handover(void)
              (unsigned)s_pl.underruns_seen);
 }
 
+// Auto-play: the speed (section) that was playing has ended. Splice like a set's handover: ramp down, then
+// HANDOVER_GAP_MS of silence (during which step() decodes the next tune's pre-roll), then the next one fades in.
+static void autoplay_advance(uint8_t mode, uint8_t section)
+{
+    char a[24], n[12];
+    speed_t sp;
+    program_section_at(&s_prog, s_pl.position > 0 ? s_pl.position - 1u : 0, &sp);
+    const char *was = speed_label(sp.index, sp.count, n, sizeof(n));
+    uint16_t from = s_part_i[0];
+    if (s_last_out) {
+        fade_ramp_to_zero(s_last_out, s_ramp, FADE_SAMPLES);
+        if (!audio_out_write(s_ramp, FADE_SAMPLES)) {
+            player_fail(&s_pl);
+            return;
+        }
+    }
+    s_last_out = 0;
+    s_fade_done = 0;
+    if (mode == AUTOPLAY_REPEAT) {
+        if (!jump_to(program_play_start(&s_prog, section))) {
+            return;
+        }
+        if (s_pl.state != PLAYER_PLAYING) {
+            player_toggle(&s_pl);   // ended -> paused by the jump -> playing
+        }
+    } else {
+        // Next / Shuffle: single tunes, like the Shuffle page was. One library: the whole index (until v5).
+        uint16_t next = autoplay_next_tune(mode, 0, s_ix.count, from, esp_random());
+        if (!open_program(next, false, false, 0, false)) {
+            return;
+        }
+    }
+    s_gap_left = seek_ms_to_sample(HANDOVER_GAP_MS, s_rate);
+    ESP_LOGI(TAG, "auto-play (%s): %s of tune %u ended -> tune %u from %s, underruns so far %u", autoplay_name(mode),
+             was, (unsigned)from + 1u, (unsigned)s_part_i[0] + 1u, log_time(a, sizeof(a), tune_ms(s_pl.position)),
+             (unsigned)s_pl.underruns_seen);
+}
+
 static void handle(const cmd_t *c)
 {
     char a[24], b[24];
@@ -662,7 +703,11 @@ static void step(void)
         audio_out_silence(SILENCE_SAMPLES);
         return;
     }
-    if (s_gap_left) {   // set: the pause between the two tunes, in small pieces so commands stay quick
+    if (s_gap_left) {   // the pause between two tunes (set, auto-play), in small pieces so commands stay quick
+        lane_t *gl = &s_lane[s_prog.seg[s_seg].part];
+        if (!gl->ready) {
+            lane_preroll_step(gl);   // a jump just before the pause: use it to decode the pre-roll (no gap later)
+        }
         uint32_t n = s_gap_left < SILENCE_SAMPLES ? s_gap_left : SILENCE_SAMPLES;
         static int16_t zeros[SILENCE_SAMPLES];
         if (!audio_out_write(zeros, n)) {
@@ -689,8 +734,18 @@ static void step(void)
     if (keep > seg_end - s_pl.position) {
         keep = seg_end - s_pl.position;   // the rest of this frame is the next play of this tune: not in the set
     }
+    uint8_t mode = s_autoplay;
+    speed_t sec;
+    program_section_at(&s_prog, s_pl.position, &sec);
+    if (mode != AUTOPLAY_OFF && keep > sec.end - s_pl.position) {
+        keep = sec.end - s_pl.position;   // auto-play: only to the end of this speed
+    }
     keep = player_accept(&s_pl, keep);
     out_write(s_pcm + first, keep);
+    if (mode != AUTOPLAY_OFF && (s_pl.position >= sec.end || s_pl.state == PLAYER_ENDED)) {
+        autoplay_advance(mode, sec.index);
+        return;
+    }
     if (s_pl.state == PLAYER_ENDED) {
         out_break(false);
         char b[24];

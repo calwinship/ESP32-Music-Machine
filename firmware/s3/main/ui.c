@@ -10,7 +10,6 @@
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_random.h"
 #include "logic/battery.h"
 #include "logic/chip_link.h"
 #include "logic/controls.h"
@@ -102,10 +101,9 @@ static lv_obj_t **s_rows;           // the real pages (the column also holds two
 static player_tune_brief_t *s_briefs;
 static bool *s_list_set;            // per tune: Set chosen on its page (only for tunes with a partner)
 static uint16_t s_list_playing;     // the tune playing when the list was opened
-// Rows 0..s_tune_rows-1 are tunes, then the menu page: Shuffle.
+// One row per tune (Shuffle is an auto-play mode on the home screen since 2026-12-05).
 static uint16_t s_tune_rows;
-#define ROW_SHUFFLE  (s_tune_rows)
-#define MENU_ROWS    1u
+#define MENU_ROWS    0u
 static uint16_t s_row_count;
 static int32_t s_spot_row = -1;     // page the list ring was last drawn for
 static bool s_list_open;
@@ -145,6 +143,13 @@ static touch_gesture_t s_tg;         // home screen touches (logic/touch_gesture
 static bool s_tg_skip;              // the touch now held began on another page: ignore it until released
 static swipe_back_t s_page_swipe;   // tune list, settings: swipe right to go back
 static uint8_t s_start_speed = SPEED_PREF_DEFAULT, s_knob_mode, s_bright = BRIGHT_DEFAULT;   // settings (NVS)
+static uint8_t s_autoplay;          // auto-play mode (NVS), the button at the bottom of the home screen
+static lv_obj_t *s_auto_btn, *s_auto_icon;
+static uint32_t s_auto_changed_ms;  // the line under the time names the new mode for AUTO_HINT_MS
+#define AUTO_HINT_MS 2000
+#define AUTO_BTN_Y   118            // where the list button was: 104 x 60, 88..148 below the centre
+#define AUTO_BTN_W   104
+#define AUTO_BTN_H   60
 static player_status_t s_shown;
 static bool s_revealed;
 static uint32_t s_start_ms;
@@ -942,7 +947,7 @@ static void set_build(void)
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
 // or turn the knob to move; the ring shows where you are in the list (accent on tunes, menu colour on the menu pages). After the
-// tunes, the menu page Shuffle. The list is endless: after Shuffle comes the first
+// tunes, nothing else. The list is endless: after the last tune comes the first
 // tune again, both ways (logic/list_wrap.h: a copy of the last page sits above the first, and of the first below
 // the last).
 static void list_restyle(void)
@@ -1007,12 +1012,6 @@ static lv_obj_t *list_page(uint16_t i)
     lv_obj_clear_flag(page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_user_data(page, (void *)(uintptr_t)i);
     lv_obj_add_event_cb(page, row_event, LV_EVENT_ALL, NULL);
-    if (i == ROW_SHUFFLE) {   // Shuffle: LVGL's built-in shuffle symbol where a tune's icon goes
-        lv_label_set_text(label(page, &lv_font_montserrat_48, COL_SETTINGS, ICON_Y), LV_SYMBOL_SHUFFLE);
-        lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "Shuffle");
-        lv_label_set_text(label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y), "a random tune");
-        return page;
-    }
     const player_tune_brief_t *b = &s_briefs[i];
 #if UI_HAVE_ICONS
     lv_color_t c = lv_color_hex(b->colour);   // the tune's colour is on its icon only
@@ -1064,7 +1063,7 @@ static bool list_build(uint16_t tunes)
         return false;
     }
     s_tune_rows = tunes;
-    s_row_count = (uint16_t)(tunes + MENU_ROWS);   // + Shuffle
+    s_row_count = (uint16_t)(tunes + MENU_ROWS);   
     for (uint16_t i = 0; i < tunes; i++) {   // cache: tune_index_get walks the index from the start each time
         if (!player_tune_brief(i, &s_briefs[i])) {
             strlcpy(s_briefs[i].title, "?", sizeof(s_briefs[i].title));
@@ -1170,18 +1169,6 @@ static void row_event(lv_event_t *e)
             return;
         }
         uint16_t i = (uint16_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target(e));
-        if (i == ROW_SHUFFLE) {
-            player_status_t st;
-            player_status_get(&st);
-            // esp_random: the chip's hardware random numbers (no seeding needed)
-            uint16_t pick = shuffle_pick(s_tune_rows, st.tune, esp_random());
-            ESP_LOGI(TAG, "shuffle: tune %u -> %u", (unsigned)st.tune + 1u, (unsigned)pick + 1u);
-            if (pick != st.tune) {   // only one tune: nothing else to play
-                player_task_select_tune(pick, false);   // shuffle plays single tunes
-            }
-            list_close("shuffle", false);
-            return;
-        }
         player_status_t st;
         player_status_get(&st);
         bool set = s_list_set[i] && s_briefs[i].partner >= 0;
@@ -1386,6 +1373,14 @@ static void home_tap(int16_t x, int16_t y)
         ESP_LOGI(TAG, "ring tapped at %d deg: speed %u of %u", (int)(((a % 3600) + 3600) % 3600 / 10),
                  (unsigned)to + 1u, (unsigned)s_tl_count);
         player_task_play_speed(to);
+        return;
+    }
+    if (abs(dx) <= AUTO_BTN_W / 2 && abs(dy - AUTO_BTN_Y) <= AUTO_BTN_H / 2) {   // auto-play: next mode
+        s_autoplay = autoplay_cycle(s_autoplay);
+        settings_save_u8(SETTING_AUTOPLAY, s_autoplay);
+        player_task_set_autoplay(s_autoplay);
+        s_auto_changed_ms = lv_tick_get();
+        ESP_LOGI(TAG, "auto-play: %s", autoplay_name(s_autoplay));
         return;
     }
     if (tap_detector_tap(&s_taps, lv_tick_get()) == TAP_DOUBLE) {   // single taps: controls_poll, after the wait
@@ -1714,7 +1709,8 @@ static void ui_refresh(lv_timer_t *t)
                    ? !hold && s_volume_changed_ms && now - s_volume_changed_ms < VOLUME_MODE_MS
                    : hold;
     bool seek_hint = s_knob_mode == KNOB_TURN_VOLUME && hold;
-    int32_t volume_shown = vol ? s_volume : seek_hint ? -3 : -1;
+    bool auto_hint = !vol && !seek_hint && s_auto_changed_ms && now - s_auto_changed_ms < AUTO_HINT_MS;
+    int32_t volume_shown = vol ? s_volume : seek_hint ? -3 : auto_hint ? -10 - s_autoplay : -1;
     if (volume_shown != shown_volume || speed_changed) {
         shown_volume = volume_shown;
         if (vol) {
@@ -1723,6 +1719,11 @@ static void ui_refresh(lv_timer_t *t)
         } else if (seek_hint) {
             lv_obj_set_style_text_color(s_sub, COL_VOLUME, 0);
             lv_label_set_text(s_sub, "Turn to seek");
+        } else if (auto_hint) {
+            static const char *const k_hint[] = {"Auto-play off", "Then the next tune", "Then a random tune",
+                                                 "Repeat this speed"};
+            lv_obj_set_style_text_color(s_sub, COL_ACCENT, 0);
+            lv_label_set_text(s_sub, k_hint[s_autoplay % AUTOPLAY_COUNT]);
         } else {
             const char *name = speed_name(st.speed, st.speed_count);
             lv_obj_set_style_text_color(s_sub, speed_colour(st.speed, st.speed_count), 0);
@@ -1732,6 +1733,13 @@ static void ui_refresh(lv_timer_t *t)
                 lv_label_set_text_fmt(s_sub, "Speed %u", (unsigned)st.speed + 1u);
             }
         }
+    }
+    static int shown_auto = -1;
+    if (shown_auto != s_autoplay) {   // Off: the "next" symbol, dim; else that mode's symbol in the accent
+        shown_auto = s_autoplay;
+        static const char *const k_sym[] = {LV_SYMBOL_NEXT, LV_SYMBOL_NEXT, LV_SYMBOL_SHUFFLE, LV_SYMBOL_LOOP};
+        lv_label_set_text(s_auto_icon, k_sym[s_autoplay % AUTOPLAY_COUNT]);
+        lv_obj_set_style_text_color(s_auto_icon, s_autoplay == AUTOPLAY_OFF ? COL_HINT : COL_ACCENT, 0);
     }
     s_shown = st;
     first = false;
@@ -1898,9 +1906,12 @@ void ui_start(int32_t volume)
     s_start_speed = settings_u8(SETTING_DEF_SPEED, SPEED_PREF_DEFAULT) % SPEED_PREF_COUNT;
     s_knob_mode = settings_u8(SETTING_KNOB_MODE, KNOB_TURN_SEEKS) % KNOB_MODE_COUNT;
     s_bright = settings_u8(SETTING_BRIGHT, BRIGHT_DEFAULT) % BRIGHT_LEVELS;
+    s_autoplay = settings_u8(SETTING_AUTOPLAY, AUTOPLAY_OFF) % AUTOPLAY_COUNT;
     player_task_set_start_speed(s_start_speed);
-    ESP_LOGI(TAG, "settings: start speed %s, knob turn = %s, brightness %u %%", speed_pref_name(s_start_speed),
-             s_knob_mode == KNOB_TURN_VOLUME ? "volume" : "seek", (unsigned)bright_percent(s_bright));
+    player_task_set_autoplay(s_autoplay);
+    ESP_LOGI(TAG, "settings: start speed %s, knob turn = %s, brightness %u %%, auto-play %s",
+             speed_pref_name(s_start_speed), s_knob_mode == KNOB_TURN_VOLUME ? "volume" : "seek",
+             (unsigned)bright_percent(s_bright), autoplay_name(s_autoplay));
     if (!bsp_display_lock(-1)) {
         return;
     }
@@ -1922,6 +1933,14 @@ void ui_start(int32_t volume)
     lv_obj_add_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
     s_time = label(s_scr, UI_FONT_TIME, COL_TEXT, TIME_Y);
     s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, SUB_Y);
+    // Auto-play button (drawing only; home_tap handles its area): the mode's symbol.
+    s_auto_btn = plain(s_scr);
+    lv_obj_set_size(s_auto_btn, AUTO_BTN_W, AUTO_BTN_H);
+    lv_obj_align(s_auto_btn, LV_ALIGN_CENTER, 0, AUTO_BTN_Y);
+    s_auto_icon = lv_label_create(s_auto_btn);
+    lv_obj_set_style_text_font(s_auto_icon, &lv_font_montserrat_20, 0);
+    lv_label_set_text(s_auto_icon, "");
+    lv_obj_center(s_auto_icon);
 
     build_list();
     set_build();
