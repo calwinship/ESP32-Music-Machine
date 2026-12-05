@@ -708,7 +708,7 @@ static void handle(const cmd_t *c)
         if (s_pl.state == PLAYER_PLAYING) {
             out_break(true);
         }
-        ESP_LOGI(TAG, "tune chosen from the list: %d%s", (int)tune + 1, set ? " (set)" : "");
+        ESP_LOGI(TAG, "tune chosen: %d%s", (int)tune + 1, set ? " (set)" : "");
         open_program((uint16_t)tune, set, false, 0, false);
         s_fade_done = 0;
         break;

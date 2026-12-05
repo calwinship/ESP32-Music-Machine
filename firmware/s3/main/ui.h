@@ -1,15 +1,17 @@
 // Screen and input routing (LVGL). Call ui_start() once after bsp_display_start() and player_task_start().
 //
-//                    | home (now playing)        | tune list open            | settings / audio output
+//                    | home (now playing)        | tune list / libraries     | settings / audio output
 //   knob             | +/-2 s per click (*)      | move to the next tune     | scroll the rows
 //   tap              | play/pause                | play the tapped tune      | rows and buttons
 //   double-tap       | restart the current speed | -                         | -
 //   ring (edge) tap  | play that speed from its start
 //   auto-play button | (bottom) next mode: Off -> Next -> Shuffle -> Repeat; the line under the time names it
 //   hold (0.4 s)     | 3 s window: the knob sets the volume (*)
-//   swipe down       | the tune list (several libraries: the library picker first) | (scrolls) | -
-//   swipe up         | open settings             | -                         | -
-//   swipe left/right | next / previous tune      | right: back (follows the finger) | right: back
+//   swipe down       | the tune list (several libraries: the picker first) | -   | settings: back (rows at top)
+//   swipe up         | settings                  | back (follows the finger) | -
+//   swipe left/right | next / previous tune      | move between tunes        | audio output: right = back
+// Back is always the way a page came in: the list comes down from the top (back = up), Settings up from below
+// (back = down), the Audio output page in from the right (back = right).
 // (*) Settings "Turn knob: Volume" swaps these: turning sets the volume, the hold window seeks.
 // Home touches are classified by logic/touch_gesture.h (decided on release; a drag is never a tap) and logged
 // ("touch: ..."). Auto-play (not Off): when the speed playing ends, the next tune (list order or random) starts at the

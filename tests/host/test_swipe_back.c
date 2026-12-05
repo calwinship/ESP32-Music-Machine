@@ -100,6 +100,31 @@ static void test_drag_back_left_clamps(void)
     CHECK_EQ(swipe_back_update(&s, false, 0, 0, t + 20), SWIPE_BACK_CANCEL);
 }
 
+static void test_up_and_down(void)
+{
+    swipe_back_t s;
+    uint32_t t = 0;
+    swipe_back_init_dir(&s, SWIPE_BACK_UP);   // tune list: it came down from the top, so back is up
+    CHECK_EQ(drag(&s, 180, 250, 5, -150, 10, &t), SWIPE_BACK_DRAGGING);
+    CHECK_EQ(s.offset, 150);
+    CHECK_EQ(swipe_back_update(&s, false, 0, 0, t + 20), SWIPE_BACK_GO);
+    CHECK_EQ(drag(&s, 100, 180, 150, 0, 10, &t), SWIPE_BACK_IDLE);      // sideways: the pages scroll
+    CHECK_EQ(swipe_back_update(&s, false, 0, 0, t + 20), SWIPE_BACK_IDLE);
+    CHECK_EQ(drag(&s, 180, 100, 0, 150, 10, &t), SWIPE_BACK_IDLE);      // down: not back
+    CHECK_EQ(swipe_back_update(&s, false, 0, 0, t + 20), SWIPE_BACK_IDLE);
+
+    swipe_back_init_dir(&s, SWIPE_BACK_DOWN);   // Settings: it came up from below, so back is down
+    CHECK_EQ(drag(&s, 180, 100, 0, 60, 3, &t), SWIPE_BACK_DRAGGING);     // a flick
+    CHECK_EQ(swipe_back_update(&s, false, 0, 0, t + 20), SWIPE_BACK_GO);
+    CHECK_EQ(s.dir, SWIPE_BACK_DOWN);                                    // kept for the next touch
+
+    swipe_back_update(&s, true, 180, 100, t += 20);   // rows not at the top: the UI blocks this touch
+    s.blocked = true;
+    CHECK_EQ(drag(&s, 180, 100, 0, 200, 10, &t), SWIPE_BACK_IDLE);
+    CHECK_EQ(swipe_back_update(&s, false, 0, 0, t + 20), SWIPE_BACK_IDLE);
+    CHECK_EQ(s.blocked, 0);                                              // only that touch
+}
+
 int main(void)
 {
     test_tap_is_ignored();
@@ -108,6 +133,7 @@ int main(void)
     test_flick_goes_back();
     test_vertical_and_left_ignored();
     test_drag_back_left_clamps();
+    test_up_and_down();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures != 0;
 }

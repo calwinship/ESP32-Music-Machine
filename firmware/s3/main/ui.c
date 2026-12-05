@@ -66,7 +66,7 @@ static const char *TAG = "ui";
 #define TL_TOUCH_IN       146    // touch band (px from the centre); the ring itself is at 170..176
 #define TL_TOUCH_OUT      190
 
-#define PAGE_H            BSP_LCD_V_RES   // tune list: one page per tune
+#define PAGE_H            BSP_LCD_H_RES   // tune list and picker: one page per tune, side by side (page width)
 #define LIST_MOVING_MS    100    // the list moved this recently: a touch stops it rather than choosing a tune
 #define LIST_KNOB_ANIM_MS 400    // knob: one page scroll, as long as LVGL's own page scroll took
 
@@ -841,7 +841,7 @@ static void set_close(const char *why)
         return;
     }
     s_set_open = false;
-    slide(s_set, false);
+    slide_from(s_set, false, FROM_BOTTOM);
     ESP_LOGI(TAG, "settings closed (%s)", why);
 }
 
@@ -851,7 +851,7 @@ static void set_open(void)
     lv_obj_scroll_to_y(s_set_list, 0, LV_ANIM_OFF);
     set_refresh();
     set_storage();
-    swipe_back_init(&s_page_swipe);
+    swipe_back_init_dir(&s_page_swipe, SWIPE_BACK_DOWN);   // it came up from below: back is down
     lv_obj_set_pos(s_set, 0, 0);
     lv_obj_clear_flag(s_set, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_set);
@@ -945,6 +945,7 @@ static void set_build(void)
     lv_obj_set_style_pad_row(s_set_list, SPK_PITCH - SPK_ROW_H, 0);
     lv_obj_set_style_pad_bottom(s_set_list, 90, 0);   // the last rows can scroll up into the wide part
     lv_obj_set_scroll_dir(s_set_list, LV_DIR_VER);
+    lv_obj_clear_flag(s_set_list, LV_OBJ_FLAG_SCROLL_ELASTIC);   // at the top, a pull down is "back", not a bounce
     lv_obj_set_scrollbar_mode(s_set_list, LV_SCROLLBAR_MODE_OFF);
     set_row(s_set_list, SET_AUDIO, "Audio");
     set_row(s_set_list, SET_SPEED, "Start speed");
@@ -1127,7 +1128,7 @@ static void pick_close(const char *why)
         return;
     }
     s_pick_open = false;
-    slide(s_pick, false);
+    slide_from(s_pick, false, FROM_TOP);
     ESP_LOGI(TAG, "library picker closed (%s)", why);
 }
 
@@ -1158,7 +1159,7 @@ static void pick_col_event(lv_event_t *e)
         s_pick_input_ms = lv_tick_get();
     }
     if (code == LV_EVENT_SCROLL_END) {
-        int32_t i = (lv_obj_get_scroll_y(s_pick_col) + PAGE_H / 2) / PAGE_H;
+        int32_t i = (lv_obj_get_scroll_x(s_pick_col) + PAGE_H / 2) / PAGE_H;
         s_pick_sel = (uint8_t)(i < 0 ? 0 : i >= s_pick_count ? s_pick_count - 1 : i);
         pick_mark();
     }
@@ -1218,9 +1219,9 @@ static void pick_open(void)
     lv_obj_clear_flag(s_pick, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_pick);
     lv_obj_update_layout(s_pick);
-    lv_obj_scroll_to_y(s_pick_col, s_pick_sel * PAGE_H, LV_ANIM_OFF);
+    lv_obj_scroll_to_x(s_pick_col, s_pick_sel * PAGE_H, LV_ANIM_OFF);
     pick_mark();
-    swipe_back_init(&s_page_swipe);
+    swipe_back_init_dir(&s_page_swipe, SWIPE_BACK_UP);   // it came down from the top: back is up
     slide_from(s_pick, true, FROM_TOP);
     s_pick_open = true;
     s_pick_input_ms = lv_tick_get();
@@ -1231,7 +1232,7 @@ static void pick_knob(int32_t delta)
 {
     int32_t i = s_pick_sel + delta;
     s_pick_sel = (uint8_t)(i < 0 ? 0 : i >= s_pick_count ? s_pick_count - 1 : i);
-    lv_obj_scroll_to_y(s_pick_col, s_pick_sel * PAGE_H, LV_ANIM_ON);
+    lv_obj_scroll_to_x(s_pick_col, s_pick_sel * PAGE_H, LV_ANIM_ON);
     pick_mark();
 }
 
@@ -1250,9 +1251,9 @@ static void pick_build_layer(void)
     lv_obj_remove_style_all(s_pick_col);
     lv_obj_set_size(s_pick_col, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_center(s_pick_col);
-    lv_obj_set_flex_flow(s_pick_col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_scroll_dir(s_pick_col, LV_DIR_VER);
-    lv_obj_set_scroll_snap_y(s_pick_col, LV_SCROLL_SNAP_CENTER);
+    lv_obj_set_flex_flow(s_pick_col, LV_FLEX_FLOW_ROW);   // side by side: swipe left/right between libraries
+    lv_obj_set_scroll_dir(s_pick_col, LV_DIR_HOR);
+    lv_obj_set_scroll_snap_x(s_pick_col, LV_SCROLL_SNAP_CENTER);
     lv_obj_add_flag(s_pick_col, LV_OBJ_FLAG_SCROLL_ONE);
     lv_obj_set_scrollbar_mode(s_pick_col, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_event_cb(s_pick_col, pick_col_event, LV_EVENT_ALL, NULL);
@@ -1306,7 +1307,7 @@ static void list_pictures(int32_t page)
 
 static void list_restyle(void)
 {
-    int32_t y = lv_obj_get_scroll_y(s_col), page = wrap_row_at(y, s_row_count, PAGE_H);
+    int32_t y = lv_obj_get_scroll_x(s_col), page = wrap_row_at(y, s_row_count, PAGE_H);
     if (page != s_spot_row) {
         list_pictures(page);
     }
@@ -1338,7 +1339,7 @@ static void list_close(const char *why, bool slide_back)
     s_pic_pin[1] = s_pic_pin[2] = s_pic_pin[3] = -1;   // the pages keep their pictures until the list moves again
     s_list_open = false;
     if (slide_back) {
-        slide(s_list, false);
+        slide_from(s_list, false, FROM_TOP);
     } else {
         fade_out(s_list);
     }
@@ -1531,9 +1532,9 @@ static void list_open(uint8_t li)
     lv_obj_clear_flag(s_list, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_list);   // over the library picker
     lv_obj_update_layout(s_list);
-    lv_obj_scroll_to_y(s_col, wrap_column_y(s_list_sel * PAGE_H, s_row_count, PAGE_H), LV_ANIM_OFF);
+    lv_obj_scroll_to_x(s_col, wrap_column_y(s_list_sel * PAGE_H, s_row_count, PAGE_H), LV_ANIM_OFF);
     list_restyle();
-    swipe_back_init(&s_page_swipe);
+    swipe_back_init_dir(&s_page_swipe, SWIPE_BACK_UP);   // it came down from the top: back is up
     slide_from(s_list, true, FROM_TOP);
     s_list_open = true;
     s_list_input_ms = lv_tick_get();
@@ -1545,8 +1546,8 @@ static void list_touched(void)
     s_list_input_ms = lv_tick_get();
     if (s_list_knob_target) {   // touched while the knob was moving it: finish on the nearest page, as LVGL would
         lv_anim_del(&s_list_pos, NULL);
-        int32_t y = lv_obj_get_scroll_y(s_col);
-        lv_obj_scroll_to_y(s_col, (y + PAGE_H / 2) / PAGE_H * PAGE_H, LV_ANIM_ON);
+        int32_t y = lv_obj_get_scroll_x(s_col);
+        lv_obj_scroll_to_x(s_col, (y + PAGE_H / 2) / PAGE_H * PAGE_H, LV_ANIM_ON);
     }
     s_list_knob_target = false;
     s_press_while_moving = lv_tick_get() - s_list_scroll_ms < LIST_MOVING_MS;
@@ -1605,7 +1606,7 @@ static void col_event(lv_event_t *e)
         break;
     case LV_EVENT_SCROLL_END:
         if (!s_list_knob_target) {
-            s_list_sel = wrap_row_at(lv_obj_get_scroll_y(s_col), s_row_count, PAGE_H);
+            s_list_sel = wrap_row_at(lv_obj_get_scroll_x(s_col), s_row_count, PAGE_H);
         }
         list_restyle();
         break;
@@ -1853,13 +1854,14 @@ static void home_touch_poll(uint32_t now)
 static void page_swipe_done(lv_anim_t *a)
 {
     lv_obj_t *layer = (lv_obj_t *)a->var;
-    if (lv_obj_get_x_aligned(layer) >= BSP_LCD_H_RES) {   // it went: reset it for next time
-        lv_obj_add_flag(layer, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_x(layer, 0);
+    if (abs(lv_obj_get_x_aligned(layer)) >= BSP_LCD_H_RES || abs(lv_obj_get_y_aligned(layer)) >= BSP_LCD_V_RES) {
+        lv_obj_add_flag(layer, LV_OBJ_FLAG_HIDDEN);   // it went: reset it for next time
+        lv_obj_set_pos(layer, 0, 0);
     }
 }
 
-// True once the page has gone back (it then slides out by itself).
+// Back the way the page came (s_page_swipe.dir): it follows the finger. True once it has gone back (it then slides
+// out by itself). Settings: only from a touch that starts with its rows at the top (else the touch scrolls them).
 static bool page_swipe_poll(lv_obj_t *layer, uint32_t now)
 {
     lv_indev_t *indev = lv_indev_get_next(NULL);
@@ -1868,30 +1870,47 @@ static bool page_swipe_poll(lv_obj_t *layer, uint32_t now)
     }
     bool pressed = indev->proc.state == LV_INDEV_STATE_PRESSED;
     lv_point_t p = indev->proc.types.pointer.act_point;
+    bool was_down = s_page_swipe.down;
     swipe_back_event_t ev = swipe_back_update(&s_page_swipe, pressed, p.x, p.y, now);
+    if (!was_down && s_page_swipe.down && layer == s_set && lv_obj_get_scroll_y(s_set_list) > 0) {
+        s_page_swipe.blocked = true;
+    }
     if (ev == SWIPE_BACK_IDLE) {
         return false;
     }
+    swipe_back_dir_t dir = s_page_swipe.dir;
+    lv_coord_t off = (lv_coord_t)s_page_swipe.offset;
     if (ev == SWIPE_BACK_STARTED) {
         lv_indev_wait_release(indev);   // this touch is a swipe now: no tap, no scroll
         lv_anim_del(layer, NULL);
         lv_obj_set_style_opa(layer, LV_OPA_COVER, 0);
-        lv_obj_set_y(layer, 0);
+        lv_obj_set_pos(layer, 0, 0);
     }
     if (ev == SWIPE_BACK_STARTED || ev == SWIPE_BACK_DRAGGING) {
-        lv_obj_set_x(layer, (lv_coord_t)s_page_swipe.offset);
+        if (dir == SWIPE_BACK_RIGHT) {
+            lv_obj_set_x(layer, off);
+        } else {
+            lv_obj_set_y(layer, dir == SWIPE_BACK_UP ? (lv_coord_t)-off : off);
+        }
         return false;
     }
+    bool go = ev == SWIPE_BACK_GO;
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, layer);
     lv_anim_set_time(&a, 180);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&a, anim_x_cb);
-    lv_anim_set_values(&a, lv_obj_get_x_aligned(layer), ev == SWIPE_BACK_GO ? BSP_LCD_H_RES : 0);
+    if (dir == SWIPE_BACK_RIGHT) {
+        lv_anim_set_exec_cb(&a, anim_x_cb);
+        lv_anim_set_values(&a, lv_obj_get_x_aligned(layer), go ? BSP_LCD_H_RES : 0);
+    } else {
+        lv_anim_set_exec_cb(&a, anim_y_cb);
+        lv_anim_set_values(&a, lv_obj_get_y_aligned(layer),
+                           go ? (dir == SWIPE_BACK_UP ? -BSP_LCD_V_RES : BSP_LCD_V_RES) : 0);
+    }
     lv_anim_set_ready_cb(&a, page_swipe_done);
     lv_anim_start(&a);
-    return ev == SWIPE_BACK_GO;
+    return go;
 }
 
 // ---- tune list: knob and wrap -----------------------------------------------------------------------------------
@@ -1900,7 +1919,7 @@ static void list_pos_anim_cb(void *var, int32_t v)
 {
     (void)var;
     s_list_pos = v;
-    lv_obj_scroll_to_y(s_col, wrap_column_y(v, s_row_count, PAGE_H), LV_ANIM_OFF);
+    lv_obj_scroll_to_x(s_col, wrap_column_y(v, s_row_count, PAGE_H), LV_ANIM_OFF);
 }
 
 static void list_pos_anim_done(lv_anim_t *a)
@@ -1912,7 +1931,7 @@ static void list_pos_anim_done(lv_anim_t *a)
 static void list_knob(int32_t delta)
 {
     if (!s_list_knob_target) {   // start from where the list is now (a flick may have moved it)
-        s_list_pos = wrap_pos_of(lv_obj_get_scroll_y(s_col), s_row_count, PAGE_H);
+        s_list_pos = wrap_pos_of(lv_obj_get_scroll_x(s_col), s_row_count, PAGE_H);
         s_list_target = (s_list_pos + PAGE_H / 2) / PAGE_H;   // not wrapped: may be s_row_count (= page 0, one on)
     }
     s_list_target += delta;
@@ -1938,9 +1957,9 @@ static void list_settle_on_twin(void)
     if (s_list_knob_target || (indev && indev->proc.state == LV_INDEV_STATE_PRESSED) || lv_anim_get(s_col, NULL)) {
         return;   // still moving or held
     }
-    int32_t y = lv_obj_get_scroll_y(s_col), twin = wrap_twin_y(y, s_row_count, PAGE_H);
+    int32_t y = lv_obj_get_scroll_x(s_col), twin = wrap_twin_y(y, s_row_count, PAGE_H);
     if (twin != y && y % PAGE_H == 0) {
-        lv_obj_scroll_to_y(s_col, twin, LV_ANIM_OFF);
+        lv_obj_scroll_to_x(s_col, twin, LV_ANIM_OFF);
     }
 }
 
@@ -2011,7 +2030,7 @@ static void controls_poll(lv_timer_t *t)
     } else if (s_set_open) {
         if (page_swipe_poll(s_set, now)) {
             s_set_open = false;
-            ESP_LOGI(TAG, "settings closed (swipe right)");
+            ESP_LOGI(TAG, "settings closed (swipe down)");
         }
         if (delta) {
             set_knob(delta);
@@ -2028,7 +2047,7 @@ static void controls_poll(lv_timer_t *t)
         if (page_swipe_poll(s_list, now)) {
             s_list_open = false;
             s_pick_input_ms = now;   // back to the picker, if it is underneath
-            ESP_LOGI(TAG, "tune list closed (swipe right)%s", s_pick_open ? ": back to the libraries" : "");
+            ESP_LOGI(TAG, "tune list closed (swipe up)%s", s_pick_open ? ": back to the libraries" : "");
         }
         if (delta) {
             list_knob(delta);
@@ -2042,7 +2061,7 @@ static void controls_poll(lv_timer_t *t)
     } else if (s_pick_open) {
         if (page_swipe_poll(s_pick, now)) {
             s_pick_open = false;
-            ESP_LOGI(TAG, "library picker closed (swipe right)");
+            ESP_LOGI(TAG, "library picker closed (swipe up)");
         }
         if (delta) {
             pick_knob(delta);
@@ -2235,8 +2254,8 @@ static void ui_refresh(lv_timer_t *t)
             lv_obj_set_style_text_color(s_sub, COL_VOLUME, 0);
             lv_label_set_text(s_sub, "Turn to seek");
         } else if (auto_hint) {
-            static const char *const k_hint[] = {"Auto-play off", "Then the next tune", "Then a random tune",
-                                                 "Repeat this speed"};
+            static const char *const k_hint[] = {"Auto-play: off", "Auto-play: next tune", "Auto-play: shuffle",
+                                                 "Auto-play: repeat"};
             lv_obj_set_style_text_color(s_sub, COL_ACCENT, 0);
             lv_label_set_text(s_sub, k_hint[s_autoplay % AUTOPLAY_COUNT]);
         } else {
@@ -2393,9 +2412,9 @@ static void build_list(void)
     lv_obj_remove_style_all(s_col);
     lv_obj_set_size(s_col, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_center(s_col);
-    lv_obj_set_flex_flow(s_col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_scroll_dir(s_col, LV_DIR_VER);
-    lv_obj_set_scroll_snap_y(s_col, LV_SCROLL_SNAP_CENTER);
+    lv_obj_set_flex_flow(s_col, LV_FLEX_FLOW_ROW);   // side by side: swipe left/right between tunes, up = back
+    lv_obj_set_scroll_dir(s_col, LV_DIR_HOR);
+    lv_obj_set_scroll_snap_x(s_col, LV_SCROLL_SNAP_CENTER);
     lv_obj_add_flag(s_col, LV_OBJ_FLAG_SCROLL_ONE);   // one tune per flick
     lv_obj_set_scrollbar_mode(s_col, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_event_cb(s_col, col_event, LV_EVENT_ALL, NULL);
