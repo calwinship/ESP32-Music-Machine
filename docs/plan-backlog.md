@@ -1,6 +1,7 @@
 # Backlog plan, 2026-12-05 (#1 #4 #5 #6 #8 #9 #10 #11 #16, default speed, auto-play, battery)
 
-Status: approved 2026-12-05, nothing built yet. Deferred: browser upload (#12), #3, any Jan 4 deadline.
+Status: approved 2026-12-05; steps 1-8 and the step-9 sleep test built 2026-12-05 on branch `backlog`, **none of it
+checked on the board yet** (checklist at the end). Deferred: browser upload (#12), #3, any Jan 4 deadline.
 
 Facts this rests on (read 2026-12-05): home input uses LVGL's own gesture/click events (`ui.c` `screen_event`); the
 list is an endless vertical pager with Shuffle, Audio output and the guide after the tunes; `logic/swipe_back.h` is the
@@ -148,3 +149,25 @@ Navigation A · default speed setting, Slow by default · auto-play on home, def
 seek ⇄ volume · see images on the Mac and the board before committing · 3-tune test set · ESP32 sleep while Jack (light
 sleep, see §6) · knob has no push · no card reader access, no power meter · no Jan 4 deadline · #3 and #12 later.
 No open questions; the image size is chosen at step 7.
+
+## 9. Built so far, and the board checks still to do (2026-12-05)
+
+Built on branch `backlog` without the board: each commit builds and passes `./test`. Nothing below has run on the board.
+Order for the session with the board: `./flash`, then `./sync-tunes --library test` (about 20 s), then go through the
+list, then sync the real library back. Every touch is logged (`touch: ...`), so `./logs 300 --reset none` during the
+checks gives the evidence for docs/hardware.md.
+
+| Step (commit) | Check on the board (yes/no) |
+|---|---|
+| 1 Guide removed, test library (ad1f334) | No "How to use" on first start or in the list; the test card shows 3 tunes |
+| 2 Gestures (8989643) | 20 each: tap = play/pause; slow and fast swipe down = list; hold = volume; pull-down from the top edge = list; swipe right in the list = back (follows the finger). Never play/pause, volume or a speed change from a swipe. Ring taps still choose speeds |
+| 3 Settings (8e2c879) | Swipe up opens Settings; Audio opens the Jack \| Bluetooth page and back returns to Settings; Start speed Slow/Medium/Fast: a tune picked from the list starts there; Turn knob = Volume swaps turn and hold; Brightness steps visibly; Storage % and MB look right |
+| 4 Auto-play (a17c46b) | The bottom button cycles Off/Next/Shuffle/Repeat (line under the time names it); with Next, the start speed plays then the next tune follows after a short pause, clean on the jack **and** on Bluetooth (0 underruns in the log); Repeat repeats the speed; the list has no Shuffle page |
+| 5 Screen (1bf4c73) | On battery: dims at 20 s, dark at 1 min playing / 2 min paused; the first touch or click only wakes it; on USB it only dims |
+| 6 INDEX v5 (def1a69) | The old v4 card still plays before re-syncing; a v5 sync of one library plays as before; the resume point survives a power cycle |
+| 7 Pictures (ae1e1ab) | First look at the preview page (`./sync-tunes --library scottish_tunes --preview-images`) and choose the size (IMAGE_SIZE); then on the board: picture in place of the icon with a ring in the tune colour, on the list pages too; pause bars on the picture; no underrun while flicking the list on Bluetooth |
+| 8 Library picker (7b0d7a6) | `./sync-tunes --library test --library scottish_tunes`: swipe down shows the two libraries; tap opens that library's list; swipe right goes back to the libraries, again goes home; auto-play Next stays inside the library |
+| 9 Sleep test (4864bfa) | Only with your OK: `./flash-esp32 --sleep-test --yes 60` (plug flipped), then plug back to the S3 and play on the jack: does the jack stay clean? The ESP32 log shows the wakes (flip the plug for its log). Then `./flash-esp32 --yes` puts the app back. If both answers are good, the next step is the real feature: a sleep command in the link protocol |
+
+Open after the checks: the image size; whether 60 s / 2 min suit you for the dark screen; whether the test library
+should change.
