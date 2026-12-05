@@ -48,6 +48,8 @@ static const char *TAG = "ui";
 #define TIME_Y            34
 #define SUB_Y             78
 #define PAUSE_Y           -122
+#define PIC_BOTTOM        -48    // a tune's picture sits with its bottom where the icon's is (tools/sync_tunes.py)
+#define PIC_RING          4      // the ring round a picture: this far out, 2 px wide, in the tune's colour
 // Tune list pages: no length (user, 2026-12-03: too crowded), so the sub line sits right under the title, and a
 // paired tune's Single | Set sits below it, sized like the Audio output page's Jack | Bluetooth.
 #define LIST_SUB_Y        16     // just below a 2-line title (its box ends at -2)
@@ -87,7 +89,8 @@ static const char *TAG = "ui";
 static lv_color_t speed_colour(uint8_t index, uint8_t count) { return lv_color_hex(speed_rgb(index, count)); }
 
 // Touched only from the LVGL task (timers and event callbacks).
-static lv_obj_t *s_scr, *s_title, *s_artist, *s_time, *s_sub, *s_icon, *s_pause;
+static lv_obj_t *s_scr, *s_title, *s_artist, *s_time, *s_sub, *s_icon, *s_pause, *s_pause_bg;
+static lv_obj_t *s_pic, *s_pic_ring;   // home: the tune's picture and the thin ring round it (instead of s_icon)
 static lv_obj_t *s_tl, *s_tl_seg[TUNE_INDEX_MAX_MARKERS];
 static lv_obj_t *s_tl_notch[TUNE_INDEX_MAX_MARKERS];   // set: small dark nick where the partner takes over
 static uint8_t s_tl_count;
@@ -948,6 +951,152 @@ static void set_build(void)
     lv_obj_add_flag(s_set, LV_OBJ_FLAG_HIDDEN);
 }
 
+// ---- tune pictures --------------------------------------------------------------------------------------------
+// INDEX.BIN v5 can name a picture per tune: an LVGL "true colour" image file made by sync-tunes (round, on black,
+// RGB565 byte-swapped as LV_COLOR_16_SWAP wants). It is read whole into PSRAM when first shown and kept in a small
+// cache: the home screen's tune and the list pages next to the one in view. A page further away gives its picture
+// up (src NULL) before the cache drops it, so no image object ever points at freed memory.
+#define PIC_CACHE   6
+#define PIC_MIN     16
+#define PIC_MAX     200
+typedef struct {
+    int32_t tune;        // -1 = empty
+    bool failed;         // reading it failed: don't try again (shows the icon)
+    uint32_t used;       // last use (LRU)
+    uint8_t *buf;
+    lv_img_dsc_t dsc;
+} pic_slot_t;
+static pic_slot_t s_pics[PIC_CACHE];
+static uint32_t s_pic_clock;
+static int32_t s_pic_pin[4] = {-1, -1, -1, -1};   // tunes in use now: never dropped
+
+static bool pic_pinned(int32_t tune)
+{
+    for (int i = 0; i < 4; i++) {
+        if (s_pic_pin[i] == tune) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Read one picture file. False (and nothing allocated) if it is missing or not the format sync-tunes writes.
+static bool pic_read(const char *name, pic_slot_t *slot)
+{
+    char path[48];
+    snprintf(path, sizeof path, "%s/%s", BSP_TUNES_PATH, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        ESP_LOGW(TAG, "picture %s: cannot open", path);
+        return false;
+    }
+    uint8_t hdr[4];
+    bool ok = fread(hdr, 1, 4, f) == 4;
+    uint32_t h32 = (uint32_t)hdr[0] | (uint32_t)hdr[1] << 8 | (uint32_t)hdr[2] << 16 | (uint32_t)hdr[3] << 24;
+    uint32_t cf = h32 & 0x1Fu, w = (h32 >> 10) & 0x7FFu, h = (h32 >> 21) & 0x7FFu;
+    ok = ok && cf == LV_IMG_CF_TRUE_COLOR && w == h && w >= PIC_MIN && w <= PIC_MAX;
+    uint32_t n = w * h * 2u;
+    uint8_t *buf = ok ? heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+    ok = buf && fread(buf, 1, n, f) == n && fgetc(f) == EOF;
+    fclose(f);
+    if (!ok) {
+        free(buf);
+        ESP_LOGW(TAG, "picture %s: not a %u..%u px round picture from sync-tunes", path, PIC_MIN, PIC_MAX);
+        return false;
+    }
+    slot->buf = buf;
+    memset(&slot->dsc, 0, sizeof(slot->dsc));
+    slot->dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    slot->dsc.header.w = w;
+    slot->dsc.header.h = h;
+    slot->dsc.data_size = n;
+    slot->dsc.data = buf;
+    return true;
+}
+
+// The picture of tune `tune` (its brief's image name), or NULL: none, unreadable, or no room in the cache.
+static const lv_img_dsc_t *pic_get(int32_t tune, const char *name)
+{
+    if (tune < 0 || !name || !name[0]) {
+        return NULL;
+    }
+    pic_slot_t *victim = NULL;   // an empty slot, else the least recently used one not in use now
+    bool victim_empty = false;
+    for (int i = 0; i < PIC_CACHE; i++) {
+        pic_slot_t *p = &s_pics[i];
+        bool empty = !p->buf && !p->failed;
+        if (!empty && p->tune == tune) {
+            p->used = ++s_pic_clock;
+            return p->failed ? NULL : &p->dsc;
+        }
+        if (empty) {
+            if (!victim_empty) {
+                victim = p;
+                victim_empty = true;
+            }
+        } else if (!victim_empty && !pic_pinned(p->tune) && (!victim || p->used < victim->used)) {
+            victim = p;
+        }
+    }
+    if (!victim) {
+        return NULL;
+    }
+    free(victim->buf);
+    *victim = (pic_slot_t){.tune = tune, .used = ++s_pic_clock};
+    uint32_t t0 = lv_tick_get();
+    if (!pic_read(name, victim)) {
+        victim->failed = true;
+        return NULL;
+    }
+    ESP_LOGI(TAG, "picture %s for tune %d: %u px, read in %u ms", name, (int)tune + 1, (unsigned)victim->dsc.header.w,
+             (unsigned)(lv_tick_get() - t0));
+    return &victim->dsc;
+}
+
+// Show a picture (or the icon) in an icon / picture / ring trio, as on the home screen and the list pages.
+static void pic_show(lv_obj_t *icon, lv_obj_t *img, lv_obj_t *ring, const lv_img_dsc_t *pic, uint32_t colour)
+{
+    if (!pic) {
+        lv_img_set_src(img, NULL);
+        lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ring, LV_OBJ_FLAG_HIDDEN);
+        if (icon) {
+            lv_obj_clear_flag(icon, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+    lv_coord_t d = (lv_coord_t)pic->header.w, cy = (lv_coord_t)(PIC_BOTTOM - d / 2);
+    lv_img_set_src(img, pic);
+    lv_obj_align(img, LV_ALIGN_CENTER, 0, cy);
+    lv_obj_set_size(ring, d + 2 * PIC_RING, d + 2 * PIC_RING);
+    lv_obj_align(ring, LV_ALIGN_CENTER, 0, cy);
+    lv_obj_set_style_border_color(ring, lv_color_hex(colour), 0);
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(ring, LV_OBJ_FLAG_HIDDEN);
+    if (icon) {
+        lv_obj_add_flag(icon, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static lv_obj_t *pic_img(lv_obj_t *parent)
+{
+    lv_obj_t *img = lv_img_create(parent);
+    lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);
+    return img;
+}
+
+static lv_obj_t *pic_ring(lv_obj_t *parent)
+{
+    lv_obj_t *r = plain(parent);
+    lv_obj_set_style_radius(r, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(r, 2, 0);
+    lv_obj_set_style_border_opa(r, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_TRANSP, 0);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
+    return r;
+}
+
 // ---- tune list ----------------------------------------------------------------------------------------------
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
@@ -955,9 +1104,48 @@ static void set_build(void)
 // tunes, nothing else. The list is endless: after the last tune comes the first
 // tune again, both ways (logic/list_wrap.h: a copy of the last page sits above the first, and of the first below
 // the last).
+// Pictures on the list pages: the page in view and its neighbours (wrapping) show theirs, every other page gives its
+// picture up first, so the cache can reuse the memory.
+static void list_pictures(int32_t page)
+{
+    int32_t near[3] = {page, (page + 1) % s_row_count, (page + s_row_count - 1) % s_row_count};
+    for (int pass = 0; pass < 2; pass++) {   // pass 0: far pages let go; pass 1: near pages load
+        if (pass == 1) {
+            for (int k = 0; k < 3; k++) {
+                s_pic_pin[1 + k] = near[k];
+            }
+        }
+        for (uint32_t c = 0; c < lv_obj_get_child_cnt(s_col); c++) {
+            lv_obj_t *pg = lv_obj_get_child(s_col, (int32_t)c);
+            int32_t i = (int32_t)(uintptr_t)lv_obj_get_user_data(pg);
+            if (i >= s_tune_rows || !s_briefs[i].image[0]) {
+                continue;
+            }
+            bool is_near = i == near[0] || i == near[1] || i == near[2];
+            if (is_near != (pass == 1)) {
+                continue;
+            }
+            lv_obj_t *icon = NULL, *img = NULL, *ring = NULL;
+            for (uint32_t k = 0; k < lv_obj_get_child_cnt(pg); k++) {
+                lv_obj_t *ch = lv_obj_get_child(pg, (int32_t)k);
+                void *tag = lv_obj_get_user_data(ch);
+                icon = tag == (void *)4 ? ch : icon;
+                img = tag == (void *)5 ? ch : img;
+                ring = tag == (void *)6 ? ch : ring;
+            }
+            if (img && ring) {
+                pic_show(icon, img, ring, is_near ? pic_get(i, s_briefs[i].image) : NULL, s_briefs[i].colour);
+            }
+        }
+    }
+}
+
 static void list_restyle(void)
 {
     int32_t y = lv_obj_get_scroll_y(s_col), page = wrap_row_at(y, s_row_count, PAGE_H);
+    if (page != s_spot_row) {
+        list_pictures(page);
+    }
     s_spot_row = page;
     // Position in the list: a short arc going round the ring as the list goes round (so it wraps too).
     int32_t span = 360 / s_row_count;
@@ -983,6 +1171,7 @@ static void fade_out(lv_obj_t *layer)
 static void list_close(const char *why, bool slide_back)
 {
     ESP_LOGI(TAG, "tune list closed (%s)", why);
+    s_pic_pin[1] = s_pic_pin[2] = s_pic_pin[3] = -1;   // the pages keep their pictures until the list moves again
     s_list_open = false;
     if (slide_back) {
         slide(s_list, false);
@@ -1022,8 +1211,14 @@ static lv_obj_t *list_page(uint16_t i)
     lv_color_t c = lv_color_hex(b->colour);   // the tune's colour is on its icon only
     char glyph[5];
     text_utf8(b->icon, glyph);
-    lv_label_set_text(label(page, UI_FONT_ICON, c, ICON_Y), b->icon ? glyph : "");
+    lv_obj_t *icon = label(page, UI_FONT_ICON, c, ICON_Y);
+    lv_label_set_text(icon, b->icon ? glyph : "");
+    lv_obj_set_user_data(icon, (void *)4);   // marks the icon (list_pictures swaps it for the picture)
 #endif
+    if (b->image[0]) {   // its picture replaces the icon while the page is near the one in view (list_pictures)
+        lv_obj_set_user_data(pic_img(page), (void *)5);
+        lv_obj_set_user_data(pic_ring(page), (void *)6);
+    }
     char shown[TUNE_INDEX_MAX_TITLE + 1];
     text_for_font(shown, sizeof(shown), b->title);
     lv_obj_t *t = title_label(page);
@@ -1742,21 +1937,32 @@ static void ui_refresh(lv_timer_t *t)
             lv_obj_add_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    if (first || st.icon != s_shown.icon || st.colour != s_shown.colour) {
-        // Tune theme: its icon in its colour (the only place the tune's colour appears).
+    if (first || st.icon != s_shown.icon || st.colour != s_shown.colour || st.heard != s_shown.heard ||
+        strcmp(st.image, s_shown.image) != 0) {
+        // Tune theme: its picture with a ring in its colour, or its icon in its colour.
         if (s_icon) {
             char glyph[5];
             text_utf8(st.icon, glyph);
             lv_label_set_text(s_icon, st.icon ? glyph : "");
             lv_obj_set_style_text_color(s_icon, lv_color_hex(st.colour), 0);
         }
+        s_pic_pin[0] = st.image[0] ? st.heard : -1;
+        const lv_img_dsc_t *pic = st.image[0] ? pic_get(st.heard, st.image) : NULL;
+        pic_show(s_icon, s_pic, s_pic_ring, pic, st.colour);
+        // Paused with a picture: the bars go on the picture's centre, on a dark disc so they show on any picture.
+        lv_coord_t py = pic ? (lv_coord_t)(PIC_BOTTOM - (lv_coord_t)pic->header.w / 2) : PAUSE_Y;
+        lv_obj_align(s_pause, LV_ALIGN_CENTER, 0, py);
+        lv_obj_align(s_pause_bg, LV_ALIGN_CENTER, 0, py);
+        lv_obj_set_style_bg_opa(s_pause_bg, pic ? LV_OPA_60 : LV_OPA_TRANSP, 0);
     }
     bool paused = st.state == PLAYER_PAUSED || st.state == PLAYER_ENDED;
     if (first || paused != (s_shown.state == PLAYER_PAUSED || s_shown.state == PLAYER_ENDED)) {
         if (paused) {
             lv_obj_clear_flag(s_pause, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_pause_bg, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_pause, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_pause_bg, LV_OBJ_FLAG_HIDDEN);
         }
     }
     if (first || st.elapsed_ms / 1000u != s_shown.elapsed_ms / 1000u) {
@@ -1913,6 +2119,13 @@ static void build_timeline(void)
 
 static void build_pause(void)
 {
+    s_pause_bg = plain(s_scr);   // under the bars when they sit on a picture
+    lv_obj_set_size(s_pause_bg, 44, 44);
+    lv_obj_set_style_radius(s_pause_bg, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_pause_bg, COL_BG, 0);
+    lv_obj_set_style_bg_opa(s_pause_bg, LV_OPA_TRANSP, 0);
+    lv_obj_align(s_pause_bg, LV_ALIGN_CENTER, 0, PAUSE_Y);
+    lv_obj_add_flag(s_pause_bg, LV_OBJ_FLAG_HIDDEN);
     s_pause = plain(s_scr);   // two rounded bars, shown while paused
     lv_obj_set_size(s_pause, 18, 20);
     lv_obj_align(s_pause, LV_ALIGN_CENTER, 0, PAUSE_Y);
@@ -1981,7 +2194,12 @@ void ui_start(int32_t volume)
     lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);   // touches on it: home_touch_poll
 
     // Pure black; the timeline ring round the edge.
+    for (int i = 0; i < PIC_CACHE; i++) {
+        s_pics[i].tune = -1;
+    }
     build_timeline();
+    s_pic = pic_img(s_scr);   // under the battery and pause bars
+    s_pic_ring = pic_ring(s_scr);
     build_battery();
     build_pause();
 #if UI_HAVE_ICONS

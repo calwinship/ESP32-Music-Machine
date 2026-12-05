@@ -193,6 +193,8 @@ static void status_update(bool title)
     s_status.tune_id = s_part[0].tune_id;
     s_status.icon = t->icon;
     s_status.colour = t->colour;
+    strlcpy(s_status.image, t->image, sizeof(s_status.image));
+    s_status.heard = s_part_i[part];
     s_status.elapsed_ms = tune_ms(heard);
     s_status.total_ms = tune_ms(s_prog.total);
     s_status.state = s_pl.state;

@@ -54,6 +54,7 @@ PARTITION_NAME = 'tunes'
 ICONS_FILE = ROOT / 'tools' / 'icons.txt'
 DEFAULT_ICON = 'music'
 RECORDING_EXTS = ('.m4a', '.mp3')
+IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp')   # a tune's picture: <title>.<ext> in markers/<lib>/ or recordings/<lib>/
 
 # Tune format: MP3 CBR mono (listening test 2026-11-15). Bitrate: SD card 96 kbps (blind test 2026-11-25 ranked
 # 96 > 64 > 48 > 32, "all pretty much the same"); built-in flash 32 kbps, which is what fits the partition.
@@ -1022,6 +1023,14 @@ def run(cmd, **kw):
     return r.stdout
 
 
+def run_bytes(cmd):
+    """run() for a command whose output is binary."""
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode != 0:
+        raise SyncError(f'{Path(cmd[0]).name} failed ({r.returncode}):\n{r.stderr.decode(errors="replace")[-2000:]}')
+    return r.stdout
+
+
 def source_duration_s(path):
     return float(run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0',
                       str(path)]).strip())
@@ -1054,6 +1063,96 @@ def recording_artist(path):
     out = run(['ffprobe', '-v', 'error', '-show_entries', 'format_tags=artist', '-of', 'default=nw=1:nk=1',
                str(path)])
     return fit_bytes(clean_artist(out.strip()), MAX_ARTIST_BYTES)
+
+
+# ---------------------------------------------------------------- tune pictures (INDEX.BIN v5)
+# Each tune can show a round picture instead of its colour icon. sync-tunes makes it here, so the board only loads it:
+# crop to the centre square, scale to IMAGE_SIZE, cut a smooth circle onto black (the screen is black, so no alpha
+# channel is needed) and store it as an LVGL 8 "true colour" image: a 4-byte header, then RGB565 pixels with the two
+# bytes of each swapped (the firmware runs LVGL with LV_COLOR_16_SWAP). The thin ring round it is drawn by the board.
+
+IMAGE_SIZE = 112             # px across (preview: --preview-images shows 96, 112 and 128 to choose from)
+IMAGE_SIZES = (96, 112, 128)
+LV_IMG_CF_TRUE_COLOR = 4
+IMAGE_CACHE = BUILD / 'images'
+
+
+def image_source(title, recording, markers_dir):
+    """Where a tune's picture comes from: markers/<lib>/<title>.<ext> (yours, tracked in git), then
+    <title>.<ext> next to the recording, then the cover art inside the recording (bought tracks have one).
+    The path to give make_image, or None (the board shows the colour icon)."""
+    key = tune_key(title)
+    for d in (markers_dir, recording.parent):
+        if d.is_dir():
+            for p in sorted(d.iterdir()):
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTS and tune_key(tune_title(p.stem)) == key:
+                    return p
+    return recording if embedded_art(recording) else None
+
+
+def embedded_art(path):
+    """True if the recording carries a picture (an attached_pic video stream)."""
+    out = run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream_disposition=attached_pic',
+               '-of', 'csv=p=0', str(path)])
+    return '1' in out.split()
+
+
+def circle_coverage(size, sub=4):
+    """For each pixel of a size x size square, how much of it (0..1) lies inside the inscribed circle: sub x sub
+    samples per pixel, so the edge is smooth. Row-major list."""
+    r2, c = (size / 2) ** 2, size / 2
+    cov = []
+    for y in range(size):
+        for x in range(size):
+            n = 0
+            for j in range(sub):
+                dy = y + (j + 0.5) / sub - c
+                for i in range(sub):
+                    dx = x + (i + 0.5) / sub - c
+                    n += dx * dx + dy * dy <= r2
+            cov.append(n / (sub * sub))
+    return cov
+
+
+def lvgl_image(rgb, size):
+    """size x size RGB888 bytes -> LVGL 8 true-colour image (header + byte-swapped RGB565), cut to a circle on
+    black. Also returns the RGB888 the board will show (for the preview)."""
+    if len(rgb) != size * size * 3:
+        raise SyncError(f'picture: expected {size * size * 3} bytes of RGB, got {len(rgb)}')
+    header = struct.pack('<I', LV_IMG_CF_TRUE_COLOR | (size << 10) | (size << 21))
+    out, shown = bytearray(header), bytearray()
+    for k, a in enumerate(circle_coverage(size)):
+        r, g, b = (round(v * a) for v in rgb[3 * k:3 * k + 3])
+        v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+        out += struct.pack('>H', v)   # LV_COLOR_16_SWAP: high byte first
+        shown += bytes(((v >> 11) * 255 // 31, (v >> 5 & 63) * 255 // 63, (v & 31) * 255 // 31))
+    return bytes(out), bytes(shown)
+
+
+def make_image(src, size=IMAGE_SIZE, cache_dir=IMAGE_CACHE):
+    """Picture file or recording with cover art -> (LVGL image bytes, RGB888 as shown). Cached by content + size."""
+    out = cache_dir / f'{file_digest(src)}-{size}.img'
+    shown_path = out.with_suffix('.rgb')
+    if not (out.exists() and shown_path.exists()):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        rgb = run_bytes(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(src), '-an', '-frames:v', '1',
+                         '-vf', f"crop='min(iw,ih)':'min(iw,ih)',scale={size}:{size}:flags=lanczos",
+                         '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+        img, shown = lvgl_image(rgb, size)
+        tmp = out.with_suffix('.tmp')
+        tmp.write_bytes(img)
+        tmp.rename(out)
+        shown_path.write_bytes(shown)
+    return out.read_bytes(), shown_path.read_bytes()
+
+
+def png_bytes(rgb, w, h):
+    """RGB888 -> a PNG file (for the preview page; standard library only)."""
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    raw = b''.join(b'\0' + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
 
 
 def wav_frames(path):
@@ -1174,6 +1273,7 @@ def cache_in_use(cache_dir):
         lib_file = markers_dir / LIBRARY_FILE
         library = (parse_library(lib_file.read_text(encoding='utf-8'), str(lib_file.relative_to(ROOT)))
                    if lib_file.exists() else None)
+        library = library if library and library.speeds else None   # a library.txt with only a name: no speeds
         for src in sorted(rec_dir.iterdir()):
             if not (src.is_file() and src.suffix.lower() in RECORDING_EXTS):
                 continue
@@ -1260,6 +1360,7 @@ class Tune:
     marker_file: Path = None
     partner_id: int = 0
     artist: str = ''
+    image_src: Path = None   # its picture (image_source), or None: the colour icon
 
 
 def scan(recordings_dir):
@@ -1274,7 +1375,7 @@ def scan(recordings_dir):
             if '/' in title:
                 raise SyncError(f'{p.name}: "/" not allowed in a title')
             tunes.append(Tune(src=p, title=title, tune_id=tune_id(title)))
-        elif p.is_file() and not p.name.startswith('.'):
+        elif p.is_file() and not p.name.startswith('.') and p.suffix.lower() not in IMAGE_EXTS:
             ignored.append(p.name)
     seen = {}
     for t in tunes:
@@ -1432,6 +1533,8 @@ def load_library(name, kbps, rate, icons):
         t.marker_file, t.markers_ms = path, starts
         new_markers.append(t)
     orphans = sorted(p.name for k, p in marker_files.items() if k not in keys)
+    for t in tunes:
+        t.image_src = image_source(t.title, t.src, markers)
 
     # 2b. sets of two (markers/sets.txt)
     sets_path = markers / SETS_FILE
@@ -1469,6 +1572,86 @@ name: {library_title(name)}
     print(f'sync-tunes: made {rec.relative_to(ROOT)}/ and {lib_file.relative_to(ROOT)}. Put the recordings in, check '
           f'the name (and speeds) in {LIBRARY_FILE}, then: ./sync-tunes --library {name}')
     return 0
+
+
+def image_centre_y(size):
+    """Where the board puts a picture (y of its centre from the screen centre, down = +): its bottom where the colour
+    icon's bottom is (-48), so the title and everything under it stay where they are. Same rule as ui.c."""
+    return -48 - size // 2
+
+
+def write_preview(libs, out_dir):
+    """--preview-images: a page with each tune that has a picture, on a mock of the 360 px round screen, once per
+    size in IMAGE_SIZES, as the board will show it (RGB565, circle on black). Returns the page's path."""
+    import html
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob('*.png'):
+        old.unlink()
+    rows = []
+    for lib in libs:
+        for t in lib.tunes:
+            if not t.image_src:
+                continue
+            for size in IMAGE_SIZES:
+                _, shown = make_image(t.image_src, size)
+                (out_dir / f'{t.tune_id:08x}-{size}.png').write_bytes(png_bytes(shown, size, size))
+            rows.append((lib, t))
+    if not rows:
+        raise SyncError('no tune has a picture: put <title>.jpg or .png in markers/<library>/ (or next to the '
+                        'recording), or use recordings with cover art')
+    colour_of = {id(t): t.colour if t.colour is not None else default_colour(t.title) for _, t in rows}
+
+    def screen(lib, t, size):
+        cy = 180 + image_centre_y(size)
+        col = f'#{colour_of[id(t)]:06X}'
+        reach = 180 - (cy - size // 2 - 4)   # how far the ring round the picture reaches from the centre
+        warn = (f'<div class="warn">ring {reach} px from the centre: overlaps the timeline ring (170)</div>'
+                if reach > 168 else
+                f'<div class="warn">reaches the battery icon (shown only on battery)</div>' if reach > 150 else '')
+        artist = f'<div class="artist">{html.escape(t.artist)}</div>' if t.artist else ''
+        return f'''<figure><div class="scr">
+<svg width="360" height="360" class="ring"><circle cx="180" cy="180" r="173" fill="none" stroke="#262626"
+ stroke-width="6"/><path d="M180 7 A173 173 0 0 1 329.8 266.5" fill="none" stroke="#4C8DFF" stroke-width="6"
+ stroke-linecap="round"/></svg>
+<div class="batt" style="top:{180 - 157 - 6}px"></div>
+<img src="{t.tune_id:08x}-{size}.png" width="{size}" height="{size}" style="left:{180 - size // 2}px;top:{cy - size // 2}px">
+<div class="pic-ring" style="left:{180 - size // 2 - 4}px;top:{cy - size // 2 - 4}px;width:{size + 4}px;height:{size + 4}px;border-color:{col}"></div>
+<div class="title" style="top:{180 - 26 - (6 if t.artist else 0) - 12}px">{html.escape(t.title)}{artist}</div>
+<div class="time" style="top:{180 + 34 - 32}px">1:23</div>
+<div class="sub" style="top:{180 + 78 - 9}px">Slow</div>
+<div class="auto" style="top:{180 + 118 - 10}px">&#x23ED;</div>
+</div><figcaption>{size} px{" (now)" if size == IMAGE_SIZE else ""}</figcaption>{warn}</figure>'''
+
+    sections = []
+    for size in IMAGE_SIZES:
+        cards = ''.join(screen(lib, t, size) for lib, t in rows)
+        sections.append(f'<h2>{size} px</h2><div class="grid">{cards}</div>')
+    page = out_dir / 'index.html'
+    page.write_text(f'''<!doctype html><meta charset="utf-8"><title>Tune pictures: preview</title>
+<style>
+body{{background:#111;color:#ddd;font:15px/1.4 -apple-system,Helvetica,Arial,sans-serif;margin:24px}}
+h1{{font-size:20px}} h2{{font-size:17px;margin-top:32px}} .note{{max-width:760px;color:#aaa}}
+.grid{{display:flex;flex-wrap:wrap;gap:20px}} figure{{margin:0}} figcaption,.warn{{font-size:13px;color:#999;text-align:center}}
+.warn{{color:#e9a}}
+.scr{{position:relative;width:360px;height:360px;border-radius:50%;background:#000;overflow:hidden;
+ font-family:Montserrat,-apple-system,Helvetica,Arial,sans-serif}}
+.scr>*{{position:absolute}} .ring{{left:0;top:0}}
+.pic-ring{{border:2px solid;border-radius:50%}}
+.batt{{left:168px;width:22px;height:12px;border:1px solid #6A6A6A;border-radius:3px;opacity:.6}}
+.title{{left:40px;width:280px;text-align:center;font-size:20px;color:#F2F2F2;line-height:24px}}
+.artist{{font-size:14px;color:#8C8C8C;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.time{{left:0;width:360px;text-align:center;font-size:56px;color:#F2F2F2;line-height:64px;font-weight:500}}
+.sub{{left:0;width:360px;text-align:center;font-size:14px;color:#4C8DFF}}
+.auto{{left:0;width:360px;text-align:center;font-size:20px;color:#5A5A5A}}
+</style>
+<h1>Tune pictures on the board's screen</h1>
+<p class="note">Each picture as the board will show it (cut to a circle on black, RGB565 colours), at actual size
+(360 px = the screen), with a thin ring in the tune's colour. The picture sits where the colour icon is now, so the
+title, time and speed name don't move. Pause bars (while paused) will go on top of the picture. Pick a size; the
+board takes whatever size sync-tunes makes (IMAGE_SIZE in tools/sync_tunes.py, now {IMAGE_SIZE}).</p>
+{"".join(sections)}
+''', encoding='utf-8')
+    return page
 
 
 def report_library(lib):
@@ -1516,6 +1699,9 @@ def main(argv=None):
                          'own tunes); the board then asks which library first')
     ap.add_argument('--new-library', metavar='NAME',
                     help='make the folders for a new library (recordings/NAME/, markers/NAME/library.txt) and stop')
+    ap.add_argument('--preview-images', action='store_true',
+                    help='write a page (build-tunes/.../preview/index.html) showing each tune\'s picture on a mock '
+                         f'of the board\'s screen at {", ".join(map(str, IMAGE_SIZES))} px, and stop (board not touched)')
     ap.add_argument('--wipe-card', action='store_true',
                     help='allow erasing an SD card that does not hold tunes yet (a new card)')
     ap.add_argument('--write-test-fixture', metavar='PATH', help=argparse.SUPPRESS)
@@ -1543,9 +1729,18 @@ def main(argv=None):
     if len({lib.title.lower() for lib in libs}) != len(libs):
         raise SyncError('two libraries have the same name: set "name:" in one\'s library.txt')
     tunes = [t for lib in libs for t in lib.tunes]
+    if args.preview_images:
+        page = write_preview(libs, build / 'preview')
+        print(f'sync-tunes: preview written: {page.relative_to(ROOT)} (open it in a browser). Board not touched.')
+        return 0
 
     # 3. index + size check
     files = [(f'T{i:02d}.MP3', t) for i, t in enumerate(tunes, 1)]
+    pictures = {}   # tune (id()) -> (8.3 name, LVGL image bytes): SD card only (the built-in partition has no room)
+    if to_card:
+        for i, t in enumerate(tunes, 1):
+            if t.image_src:
+                pictures[id(t)] = (f'I{i:02d}.IMG', make_image(t.image_src)[0])
     index_libs, at = [], 0
     for lib in libs:
         index_libs.append(IndexLibrary(lib.title, at, len(lib.tunes)))
@@ -1554,15 +1749,16 @@ def main(argv=None):
                                    len(t.stream.audio), t.stream.delay, MP3_SAMPLES_PER_FRAME, t.markers_ms,
                                    seconds_table(t.stream), icons[t.icon],
                                    t.colour if t.colour is not None else default_colour(t.title), t.partner_id,
-                                   t.artist)
+                                   t.artist, pictures.get(id(t), ('', b''))[0])
                          for name, t in files], libraries=index_libs)
-    root_files = len(files) + 1
+    root_files = len(files) + len(pictures) + 1
     if root_files > (SD_ROOT_ENTRIES if to_card else ROOT_ENTRIES):
         raise SyncError(f'{root_files} files are more than the card\'s root directory holds; sync fewer tunes')
     read_index(index)  # self-check
     total_min = sum(t.stream.total_samples for t in tunes) / rate / 60
     if to_card:
-        clusters, spc = sd_layout([len(t.stream.audio) for _, t in files] + [len(index)])
+        clusters, spc = sd_layout([len(t.stream.audio) for _, t in files] + [len(index)]
+                                  + [len(img) for _, img in pictures.values()])
         where = 'the SD card'
     else:
         part = partition_size(PARTITIONS_CSV, PARTITION_NAME)
@@ -1585,10 +1781,13 @@ def main(argv=None):
     stage.mkdir(parents=True)
     for name, t in files:
         (stage / name).write_bytes(t.stream.audio)
+    for name, img in pictures.values():
+        (stage / name).write_bytes(img)
     (stage / 'INDEX.BIN').write_bytes(index)
     if to_card:
         image = build / 'card.img'
-        image.write_bytes(fat16_image([(name, t.stream.audio) for name, t in files] + [('INDEX.BIN', index)],
+        image.write_bytes(fat16_image([(name, t.stream.audio) for name, t in files] + list(pictures.values())
+                                      + [('INDEX.BIN', index)],
                                       clusters, spc, volume_id=zlib.crc32(index), root_entries=SD_ROOT_ENTRIES))
         part = image.stat().st_size
     else:
@@ -1636,8 +1835,9 @@ def main(argv=None):
         for t in lib.tunes:
             marks = ', '.join(format_time_ms(m) for m in t.markers_ms) or '-'
             colour = t.colour if t.colour is not None else default_colour(t.title)
+            pic = 'picture' if id(t) in pictures else t.icon
             print(f'  {names_of[id(t)]}  {t.tune_id:08x}  {format_time_ms(t.stream.total_samples * 1000 // rate):>7}  '
-                  f'starts: {marks:<22} {t.icon:<9} #{colour:06X}  {t.title}' + (f'  ({t.artist})' if t.artist else ''))
+                  f'starts: {marks:<22} {pic:<9} #{colour:06X}  {t.title}' + (f'  ({t.artist})' if t.artist else ''))
     if to_card:
         if card:
             usable = min(card, FAT16_MAX_CLUSTERS * 64 * SD_SECTOR)

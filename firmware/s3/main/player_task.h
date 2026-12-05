@@ -15,6 +15,8 @@ typedef struct {
     uint32_t tune_id;                       // the chosen tune (in a set: the one that plays first)
     uint16_t icon;                          // FontAwesome code point (tools/icons.txt) of the tune being heard
     uint32_t colour;                        // its theme colour 0xRRGGBB
+    char image[TUNE_INDEX_MAX_NAME + 1];    // its picture (8.3 name under BSP_TUNES_PATH), "" = show the icon
+    uint16_t heard;                         // index of the tune being heard (in a set: A or B)
     uint32_t elapsed_ms;                    // position in the recording (in a set: in the set)
     uint32_t total_ms;
     player_state_t state;
