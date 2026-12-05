@@ -23,6 +23,8 @@
 // Background pure black; the tune's colour is only on its icon.
 // Battery icon (top): level from logic/battery.h, only while on battery (hidden on USB).
 // Boot: the backlight stays off until the first screen is drawn, then fades in (no white flash).
+// Battery (logic/screen.h): no input for 20 s dims the screen; it goes dark after 1 min while a tune plays, 2 min
+// otherwise (on USB it only dims). Dark: nothing is redrawn, and the first touch or knob click only wakes it.
 #pragma once
 #include <stdint.h>
 

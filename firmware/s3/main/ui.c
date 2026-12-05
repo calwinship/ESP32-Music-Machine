@@ -16,6 +16,7 @@
 #include "logic/list_wrap.h"
 #include "logic/look.h"
 #include "logic/prefs.h"
+#include "logic/screen.h"
 #include "logic/swipe_back.h"
 #include "logic/touch_gesture.h"
 #include "player_task.h"
@@ -143,6 +144,10 @@ static touch_gesture_t s_tg;         // home screen touches (logic/touch_gesture
 static bool s_tg_skip;              // the touch now held began on another page: ignore it until released
 static swipe_back_t s_page_swipe;   // tune list, settings: swipe right to go back
 static uint8_t s_start_speed = SPEED_PREF_DEFAULT, s_knob_mode, s_bright = BRIGHT_DEFAULT;   // settings (NVS)
+static screen_state_t s_screen;     // backlight: on, dimmed or dark (logic/screen.h)
+static uint32_t s_input_ms;         // last touch or knob click
+static bool s_on_usb = true;        // until the first battery reading: never dark
+static bool s_refresh_all = true;   // ui_refresh redraws everything (boot, and waking from dark)
 static uint8_t s_autoplay;          // auto-play mode (NVS), the button at the bottom of the home screen
 static lv_obj_t *s_auto_btn, *s_auto_icon;
 static uint32_t s_auto_changed_ms;  // the line under the time names the new mode for AUTO_HINT_MS
@@ -1527,11 +1532,47 @@ static void list_settle_on_twin(void)
     }
 }
 
+static void screen_apply(screen_state_t want, const char *why)
+{
+    if (want == s_screen) {
+        return;
+    }
+    if (s_screen == SCREEN_OFF) {
+        s_refresh_all = true;   // nothing was drawn while dark
+    }
+    s_screen = want;
+    bsp_backlight_set(screen_duty(want, bright_duty(s_bright)));
+    ESP_LOGI(TAG, "screen %s (%s)", screen_state_name(want), why);
+}
+
+// Any input keeps the screen on; while it is dark the first input only wakes it. Returns the knob clicks left to act on.
+static int32_t screen_input(uint32_t now, int32_t delta)
+{
+    lv_indev_t *indev = lv_indev_get_next(NULL);
+    bool touching = indev && indev->proc.state == LV_INDEV_STATE_PRESSED;
+    if (touching || delta) {
+        if (s_screen == SCREEN_OFF && s_revealed) {
+            screen_apply(SCREEN_ON, touching ? "touch" : "knob");
+            if (touching) {
+                lv_indev_wait_release(indev);   // this touch did its job: no tap on anything
+                touch_gesture_init(&s_tg);
+                s_tg_skip = true;
+            }
+            delta = 0;
+        }
+        s_input_ms = now;
+    }
+    if (s_revealed) {
+        screen_apply(screen_state(now - s_input_ms, s_shown.state == PLAYER_PLAYING, s_on_usb), "idle");
+    }
+    return delta;
+}
+
 static void controls_poll(lv_timer_t *t)
 {
     (void)t;
     uint32_t now = lv_tick_get();
-    int32_t delta = bsp_knob_take_delta();
+    int32_t delta = screen_input(now, bsp_knob_take_delta());
 
     if (tap_detector_poll(&s_taps, now) == TAP_SINGLE) {
         player_task_tap();
@@ -1636,6 +1677,7 @@ static void battery_show(void)
     }
     any = true;
     shown = b;
+    s_on_usb = b.plugged;
     if (b.plugged) {   // on USB the pin reads the USB supply, not the cell: show nothing
         lv_obj_add_flag(s_batt, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -1646,14 +1688,41 @@ static void battery_show(void)
     lv_obj_set_style_bg_color(s_batt_fill, b.level <= 10 ? COL_EMPTY : b.level <= 20 ? COL_LOW : COL_DIM, 0);
 }
 
+static void battery_tick(uint32_t now)   // every BATTERY_SAMPLE_MS (logic/battery.h smooths at that rate)
+{
+    static uint32_t battery_ms;
+    static bool battery_once;
+    if (!battery_once || now - battery_ms >= BATTERY_SAMPLE_MS) {
+        battery_once = true;
+        battery_ms = now;
+        battery_show();
+    }
+}
+
+// Remember where we are (NVS), sparingly: logic/controls.h resume_should_save.
+static void resume_save(uint32_t now, const player_status_t *st)
+{
+    if (st->tune_count && st->state != PLAYER_ERROR && st->state != PLAYER_IDLE &&
+        resume_should_save(&s_saver, now, st->tune_id, st->elapsed_ms, st->set, st->state == PLAYER_PLAYING)) {
+        settings_save_resume(st->tune_id, st->elapsed_ms, st->set);
+    }
+}
+
 static void ui_refresh(lv_timer_t *t)
 {
     (void)t;
-    static bool first = true;
     static int32_t shown_volume = -2;
     uint32_t now = lv_tick_get();
     player_status_t st;
     player_status_get(&st);
+    if (s_screen == SCREEN_OFF) {   // dark: draw nothing (saves the CPU and the display bus); keep the rest going
+        s_shown.state = st.state;   // screen_input needs to know whether a tune plays
+        battery_tick(now);
+        resume_save(now, &st);
+        return;
+    }
+    bool first = s_refresh_all;
+    s_refresh_all = false;
 
     if (first || strcmp(st.title, s_shown.title) != 0 || strcmp(st.artist, s_shown.artist) != 0) {
         char buf[TUNE_INDEX_MAX_TITLE + 1];
@@ -1735,14 +1804,13 @@ static void ui_refresh(lv_timer_t *t)
         }
     }
     static int shown_auto = -1;
-    if (shown_auto != s_autoplay) {   // Off: the "next" symbol, dim; else that mode's symbol in the accent
+    if (first || shown_auto != s_autoplay) {   // Off: the "next" symbol, dim; else that mode's symbol in the accent
         shown_auto = s_autoplay;
         static const char *const k_sym[] = {LV_SYMBOL_NEXT, LV_SYMBOL_NEXT, LV_SYMBOL_SHUFFLE, LV_SYMBOL_LOOP};
         lv_label_set_text(s_auto_icon, k_sym[s_autoplay % AUTOPLAY_COUNT]);
         lv_obj_set_style_text_color(s_auto_icon, s_autoplay == AUTOPLAY_OFF ? COL_HINT : COL_ACCENT, 0);
     }
     s_shown = st;
-    first = false;
 
     if (s_spk_open) {
         spk_refresh();
@@ -1751,13 +1819,7 @@ static void ui_refresh(lv_timer_t *t)
         set_refresh();
     }
 
-    static uint32_t battery_ms;
-    static bool battery_once;
-    if (!battery_once || now - battery_ms >= BATTERY_SAMPLE_MS) {
-        battery_once = true;
-        battery_ms = now;
-        battery_show();
-    }
+    battery_tick(now);
 
     // Boot: light the screen only once it shows the tune (or an error), so there's no flash of an empty or white
     // screen. Draw the frame now, then fade the backlight in.
@@ -1770,11 +1832,7 @@ static void ui_refresh(lv_timer_t *t)
         title_check_fit(st.tune_count);
     }
 
-    // Remember where we are (NVS), sparingly: logic/controls.h resume_should_save.
-    if (st.tune_count && st.state != PLAYER_ERROR && st.state != PLAYER_IDLE &&
-        resume_should_save(&s_saver, now, st.tune_id, st.elapsed_ms, st.set, st.state == PLAYER_PLAYING)) {
-        settings_save_resume(st.tune_id, st.elapsed_ms, st.set);
-    }
+    resume_save(now, &st);
 }
 
 // ---- building the screens -----------------------------------------------------------------------------------
@@ -1896,7 +1954,7 @@ void ui_start(int32_t volume)
 {
     s_volume = volume;
     battery_init(&s_battery);
-    s_start_ms = lv_tick_get();
+    s_start_ms = s_input_ms = lv_tick_get();
     knob_seek_init(&s_seek);
     uint32_t id, ms;
     bool set;
