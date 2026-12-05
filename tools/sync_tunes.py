@@ -1091,9 +1091,12 @@ def image_source(title, recording, markers_dir):
 
 
 def embedded_art(path):
-    """True if the recording carries a picture (an attached_pic video stream)."""
-    out = run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream_disposition=attached_pic',
-               '-of', 'csv=p=0', str(path)])
+    """True if the recording carries a picture (an attached_pic video stream). False if ffprobe can't read it."""
+    try:
+        out = run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries',
+                   'stream_disposition=attached_pic', '-of', 'csv=p=0', str(path)])
+    except (SyncError, OSError):
+        return False
     return '1' in out.split()
 
 

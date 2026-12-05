@@ -1,6 +1,7 @@
 """Host tests for tools/sync_tunes.py (stdlib only; run by ./test). No ffmpeg, IDF or board needed."""
 import os
 import shutil
+import re
 import struct
 import subprocess
 import sys
@@ -394,6 +395,52 @@ class Sets(unittest.TestCase):
     def test_repo_sets_file_parses(self):
         path = HERE.parent.parent / 'markers' / 'sets.txt'
         self.assertGreaterEqual(len(st.parse_sets(path.read_text(encoding='utf-8'), 'markers/sets.txt')), 8)
+
+
+class Pictures(unittest.TestCase):
+    def test_lvgl_image_header_and_pixels(self):
+        size = 8
+        img, shown = st.lvgl_image(bytes((255, 0, 0)) * size * size, size)
+        (hdr,) = struct.unpack_from('<I', img)
+        self.assertEqual((hdr & 0x1F, hdr >> 10 & 0x7FF, hdr >> 21), (st.LV_IMG_CF_TRUE_COLOR, size, size))
+        self.assertEqual(len(img), 4 + size * size * 2)
+        px = lambda x, y: img[4 + 2 * (y * size + x):6 + 2 * (y * size + x)]
+        self.assertEqual(px(4, 4), b'\xf8\x00')   # pure red, RGB565 high byte first (LV_COLOR_16_SWAP)
+        self.assertEqual(px(0, 0), b'\x00\x00')   # corner: outside the circle, black
+        self.assertEqual(shown[3 * (4 * size + 4):3 * (4 * size + 4) + 3], bytes((255, 0, 0)))
+        with self.assertRaises(st.SyncError):
+            st.lvgl_image(b'\0' * 10, size)
+
+    def test_circle_edge_is_smooth(self):
+        cov = st.circle_coverage(20)
+        self.assertEqual(cov[10 * 20 + 10], 1.0)
+        self.assertEqual(cov[0], 0.0)
+        self.assertTrue(any(0 < c < 1 for c in cov))                       # partly covered edge pixels
+        self.assertAlmostEqual(sum(cov), 3.14159 * 100, delta=4)          # area of the circle
+        self.assertEqual(cov, [cov[y * 20 + 19 - x] for y in range(20) for x in range(20)])   # symmetric
+
+    def test_png(self):
+        data = st.png_bytes(bytes(range(12)) * 2, 2, 4)
+        self.assertEqual(data[:8], b'\x89PNG\r\n\x1a\n')
+        self.assertEqual(struct.unpack('>II', data[16:24]), (2, 4))
+
+    def test_placement_matches_the_firmware(self):
+        ui = (HERE.parent.parent / 'firmware' / 's3' / 'main' / 'ui.c').read_text(encoding='utf-8')
+        bottom = int(re.search(r'#define PIC_BOTTOM\s+(-?\d+)', ui).group(1))
+        self.assertEqual(st.image_centre_y(112), bottom - 56)
+
+    def test_image_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            rec, mk = Path(d) / 'rec', Path(d) / 'mk'
+            rec.mkdir()
+            mk.mkdir()
+            song = rec / 'Clare Jig.m4a'
+            song.write_bytes(b'not audio')
+            self.assertIsNone(st.image_source('Clare Jig', song, mk))      # no picture, unreadable file: none
+            (rec / 'clare  jig.JPG').write_bytes(b'x')
+            self.assertEqual(st.image_source('Clare Jig', song, mk), rec / 'clare  jig.JPG')
+            (mk / 'Clare Jig.png').write_bytes(b'x')
+            self.assertEqual(st.image_source('Clare Jig', song, mk), mk / 'Clare Jig.png')   # markers/ first
 
 
 class Libraries(unittest.TestCase):
