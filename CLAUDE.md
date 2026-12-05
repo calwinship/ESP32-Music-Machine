@@ -15,7 +15,8 @@ in progress; factory image backed up, `docs/backups.md`).
 - `./sync-tunes [--wipe-card] [--built-in] [--no-flash]`: `recordings/*.m4a` → MP3 +
   `INDEX.BIN` → FAT image → **SD card** (default, 96 kbps, own FAT16 builder, written through the running firmware over
   USB: `tools/board_link.py`, ~0.3 MB/s) or, with `--built-in`, **only** the S3 `tunes` flash partition (32 kbps,
-  fatfsgen + parttool, ~2–3 min). A card without tunes is only erased with `--wipe-card`. Cache/images in `build-tunes/`.
+  fatfsgen + parttool, ~2–3 min). A card without tunes is only erased with `--wipe-card`. Cache/images in `build-tunes/`
+  (after each run, cache files no library uses any more are deleted; recordings never).
   `--library NAME`: another board's tunes from `recordings/NAME/` + `markers/NAME/` (Dad's board: `scottish_tunes`,
   bought MP3s; its `library.txt` `speeds: 75 100` renders slow + full speed with Rubber Band, exact starts)
 - `./mark "<title>" [--all]`: interactive (afplay): check / re-tap each play start by ear; rewrites the markers file

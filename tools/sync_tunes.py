@@ -7,7 +7,8 @@ Run through ./sync-tunes (IDF Python env). Steps:
      --library NAME: recordings/NAME/ and markers/NAME/ instead (another board's tunes). If markers/NAME/library.txt
      gives `speeds:`, each recording becomes one tune: every speed in turn (time-stretched, same pitch), so the
      start of each play is known exactly and nothing is guessed.
-  2. ffmpeg -> MP3 CBR mono (cached in build-tunes/cache). Our own parser walks the frames, drops the Info/LAME frame
+  2. ffmpeg -> MP3 CBR mono (cached in build-tunes/cache; at the end of a run, cache files that no library uses
+     any more are deleted, recordings never). Our own parser walks the frames, drops the Info/LAME frame
      and records, for every second, where decoding must start so that seeking to any sample in it is exact.
   3. markers/<title>.txt (git-tracked) gives the start time of each play (and icon, colour, artist; without an
      `artist:` line the recording's own artist tag is used); markers/sets.txt pairs tunes into sets of
@@ -917,14 +918,18 @@ def source_duration_s(path):
                       str(path)]).strip())
 
 
-def encode(src, cache_dir, bitrate_kbps=FLASH_BITRATE_KBPS, sample_rate=FLASH_SAMPLE_RATE):
-    """recording -> MP3 bytes (cached by content + settings)."""
+def _encode_path(src, cache_dir, bitrate_kbps, sample_rate):
     settings = f'mp3 cbr {bitrate_kbps}k {sample_rate}Hz {CHANNELS}ch v1'
     h = hashlib.sha256(settings.encode())
     with open(src, 'rb') as f:
         for chunk in iter(lambda: f.read(1 << 20), b''):
             h.update(chunk)
-    out = cache_dir / f'{h.hexdigest()[:24]}.mp3'
+    return cache_dir / f'{h.hexdigest()[:24]}.mp3'
+
+
+def encode(src, cache_dir, bitrate_kbps=FLASH_BITRATE_KBPS, sample_rate=FLASH_SAMPLE_RATE):
+    """recording -> MP3 bytes (cached by content + settings)."""
+    out = _encode_path(src, cache_dir, bitrate_kbps, sample_rate)
     if not out.exists():
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp = out.with_suffix('.tmp.mp3')
@@ -1047,6 +1052,50 @@ def prepare_speeds(srcs, library, cache_dir, bitrate_kbps, sample_rate, workers=
                 for f in futures:
                     f.cancel()
                 raise
+
+
+def cache_in_use(cache_dir):
+    """Every cache file some library still needs, as things stand now: each library (recordings/ and its folders,
+    not-synced excepted) x both targets (SD card, built-in flash) x its current speeds. Raises SyncError if a
+    library.txt can't be read, so nothing is pruned on a guess."""
+    keep = set()
+    libraries = [(RECORDINGS, MARKERS)] + [(d, MARKERS / d.name) for d in sorted(RECORDINGS.iterdir())
+                                           if d.is_dir() and d.name != 'not-synced']
+    for rec_dir, markers_dir in libraries:
+        lib_file = markers_dir / LIBRARY_FILE
+        library = (parse_library(lib_file.read_text(encoding='utf-8'), str(lib_file.relative_to(ROOT)))
+                   if lib_file.exists() else None)
+        for src in sorted(rec_dir.iterdir()):
+            if not (src.is_file() and src.suffix.lower() in RECORDING_EXTS):
+                continue
+            digest = file_digest(src) if library else None
+            for kbps, rate in ((SD_BITRATE_KBPS, SD_SAMPLE_RATE), (FLASH_BITRATE_KBPS, FLASH_SAMPLE_RATE)):
+                if library:
+                    keep.update(_speeds_paths(digest, library, cache_dir, kbps, rate))
+                    for pct in library.speeds:
+                        keep.update(_stretch_paths(digest, pct, library.stretch, rate, cache_dir))
+                else:
+                    keep.add(_encode_path(src, cache_dir, kbps, rate))
+    return keep
+
+
+def prune_cache(cache_dir):
+    """Delete the cache files no library uses any more (old speeds, changed or removed recordings, unfinished
+    files). Only ever touches files directly inside build-tunes/cache: never recordings/ or markers/.
+    Returns (files removed, bytes freed)."""
+    if not cache_dir.is_dir():
+        return 0, 0
+    keep = {p.resolve() for p in cache_in_use(cache_dir)}
+    root = cache_dir.resolve()
+    removed, freed = 0, 0
+    for p in cache_dir.iterdir():
+        p = p.resolve()
+        if p.parent != root or not p.is_file() or p in keep:
+            continue
+        freed += p.stat().st_size
+        p.unlink()
+        removed += 1
+    return removed, freed
 
 
 def encode_speeds(src, library, cache_dir, bitrate_kbps, sample_rate):
@@ -1359,7 +1408,14 @@ def main(argv=None):
             raise SyncError(f'parttool failed ({r.returncode}); the {PARTITION_NAME} partition may be incomplete, '
                             'run ./sync-tunes --built-in again')
 
-    # 6. report
+    # 6. tidy the cache: files nothing uses any more (the recordings themselves are never touched)
+    try:
+        pruned, freed = prune_cache(BUILD / 'cache')
+    except SyncError as e:          # the sync itself worked: say why nothing was tidied, don't fail
+        print(f'cache: not tidied ({e})')
+        pruned, freed = 0, 0
+
+    # 7. report
     print(f'\nsync-tunes: {len(tunes)} tunes' + (f' from library "{args.library}"' if args.library else '')
           + f' for {where} ({total_min:.1f} min, MP3 {kbps} kbps mono '
           f'{rate / 1000:g} kHz)')
@@ -1377,6 +1433,8 @@ def main(argv=None):
     else:
         print(f'space: {mb(used)} used of {mb(capacity)}, {mb(capacity - used)} left '
               f'(~{minutes_at_bitrate(capacity - used, kbps):.0f} min at {kbps} kbps)')
+    if pruned:
+        print(f'cache: removed {pruned} old files from {(BUILD / "cache").relative_to(ROOT)} ({mb(freed)} freed)')
     if new_markers:
         print('\nmarkers: new recordings got their play starts guessed (written to markers/). On the board, tap each '
               'speed on the ring and listen; if one starts in the wrong place: ./mark "<title>", then ./sync-tunes')

@@ -476,6 +476,54 @@ class SpeedsRender(unittest.TestCase):
         self.render('rubberband')
 
 
+class CachePrune(unittest.TestCase):
+    """Old cache files go; what any library (own or another board's, both targets) still uses stays; recordings,
+    markers and anything outside the cache folder are never touched."""
+
+    def test_prune_keeps_what_is_used_and_nothing_else(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rec, mk, cache = root / 'recordings', root / 'markers', root / 'build-tunes' / 'cache'
+            for p, data in ((rec / 'Mine.m4a', b'mine'), (rec / 'dad' / 'Reel.mp3', b'reel'),
+                            (rec / 'not-synced' / 'Old.m4a', b'old'), (mk / 'dad' / 'library.txt', b'speeds: 60 100\n'),
+                            (cache / 'sub' / 'keep.txt', b'x')):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            lib, dig = st.Library([60, 100], 'rubberband'), st.file_digest(rec / 'dad' / 'Reel.mp3')
+            used = [st._encode_path(rec / 'Mine.m4a', cache, 96, 44100), st._encode_path(rec / 'Mine.m4a', cache, 32, 32000),
+                    *st._speeds_paths(dig, lib, cache, 96, 44100), *st._stretch_paths(dig, 60, 'rubberband', 44100, cache)]
+            old = [*st._speeds_paths(dig, st.Library([60, 75, 100], 'rubberband'), cache, 96, 44100),
+                   *st._stretch_paths(dig, 75, 'rubberband', 44100, cache), cache / 'abc.tmp.mp3',
+                   st._encode_path(rec / 'not-synced' / 'Old.m4a', cache, 96, 44100)]
+            for p in used + old:
+                p.write_bytes(b'12345')
+            with mock.patch.object(st, 'ROOT', root), mock.patch.object(st, 'RECORDINGS', rec), \
+                    mock.patch.object(st, 'MARKERS', mk):
+                self.assertEqual(st.prune_cache(cache), (len(old), 5 * len(old)))
+                self.assertEqual(st.prune_cache(cache), (0, 0))
+            self.assertTrue(all(p.exists() for p in used))
+            self.assertFalse(any(p.exists() for p in old))
+            for p in (rec / 'Mine.m4a', rec / 'dad' / 'Reel.mp3', rec / 'not-synced' / 'Old.m4a',
+                      mk / 'dad' / 'library.txt', cache / 'sub' / 'keep.txt'):
+                self.assertTrue(p.exists(), p)
+
+    def test_unreadable_library_file_prunes_nothing(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rec, mk, cache = root / 'recordings', root / 'markers', root / 'cache'
+            for p, data in ((rec / 'dad' / 'Reel.mp3', b'reel'), (mk / 'dad' / 'library.txt', b'speeds: fast\n'),
+                            (cache / 'old.mp3', b'x')):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            with mock.patch.object(st, 'ROOT', root), mock.patch.object(st, 'RECORDINGS', rec), \
+                    mock.patch.object(st, 'MARKERS', mk):
+                with self.assertRaises(st.SyncError):
+                    st.prune_cache(cache)
+            self.assertTrue((cache / 'old.mp3').exists())
+
+
 class Space(unittest.TestCase):
     def test_fat_overhead_for_the_tunes_partition(self):
         # 0xCF0000 / 4096 = 3312 sectors: 1 boot + 4 root dir + 2 FATs x 2 sectors (FAT12) = 9 sectors overhead
