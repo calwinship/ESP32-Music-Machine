@@ -75,7 +75,7 @@ in progress; factory image backed up, `docs/backups.md`).
   The firmware takes the rate per tune from INDEX.BIN; tune ID = FNV-1a of the normalised title
 - `docs/backups.md`: factory S3 flash backup checksum (file in `~/esp/backups/`, outside git)
 - `docs/plan-backlog.md`: backlog plan approved 2026-12-05 (navigation, gestures, settings, INDEX v5, pictures,
-  auto-play, battery); steps 1-8 built on branch `backlog`, **not yet checked on the board**
+  auto-play, battery); built and merged 2026-12-05, mostly checked on the board (verification log). Still open: §10
 - `docs/recording-feasibility.md`: on-board recording vs phone upload (study 2026-12-03; recommendation: keep phone → Mac)
 
 ## Rules

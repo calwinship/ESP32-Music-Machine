@@ -1,7 +1,7 @@
 # Backlog plan, 2026-12-05 (#1 #4 #5 #6 #8 #9 #10 #11 #16, default speed, auto-play, battery)
 
-Status: approved 2026-12-05; steps 1-8 and the step-9 sleep test built 2026-12-05 on branch `backlog`, **none of it
-checked on the board yet** (checklist at the end). Deferred: browser upload (#12), #3, any Jan 4 deadline.
+Status: built 2026-12-05 and merged into main the same day; most of it checked on the board (docs/hardware.md
+verification log). What is still open: §10. Deferred: browser upload (#12), #3, any Jan 4 deadline.
 
 Facts this rests on (read 2026-12-05): home input uses LVGL's own gesture/click events (`ui.c` `screen_event`); the
 list is an endless vertical pager with Shuffle, Audio output and the guide after the tunes; `logic/swipe_back.h` is the
@@ -171,3 +171,17 @@ checks gives the evidence for docs/hardware.md.
 
 Open after the checks: the image size; whether 60 s / 2 min suit you for the dark screen; whether the test library
 should change.
+
+## 10. After the board session of 2026-12-05 (merged into main)
+
+Checked on the board: gestures; swipe left/right = next/previous tune; back the way a page came (list and picker
+up, Settings down, Audio output right); tunes and libraries side by side; Settings; auto-play; 96 px pictures; the
+one-column layout with a 40 px time; two libraries (own + scottish_tunes, now on the user's card).
+
+Changed after the board was unplugged (6ec5d9e), **not yet seen on the board**: the ring highlights the speed
+playing (wider, bright; the others dimmed); auto-play has three modes (Play in order, Shuffle, Repeat speed; no Off),
+named where the speed name is; "Skip ±2 s" instead of "Seek".
+
+Still to check: 3 underruns counted right after the board restarted from the 17-minute sync (cause unknown:
+`./logs 25` at boot); the screen going dark on battery; auto-play and pictures over Bluetooth; the ESP32 sleep test
+(`./flash-esp32 --sleep-test --yes`, user's OK). Also: does Shuffle earn its place on a full library.
