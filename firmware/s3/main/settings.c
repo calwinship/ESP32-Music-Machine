@@ -12,7 +12,6 @@ static const char *TAG = "settings";
 #define KEY_TUNE    "tune_id"
 #define KEY_POS     "pos_ms"
 #define KEY_SET     "set"        // 1 = the tune was playing as its set of two (pos_ms is then the set time)
-#define KEY_GUIDE   "guide_seen"
 
 void settings_init(void)
 {
@@ -97,29 +96,31 @@ void settings_save_resume(uint32_t tune_id, uint32_t position_ms, bool set)
              (unsigned)position_ms);
 }
 
-bool settings_guide_seen(void)
+uint8_t settings_u8(const char *key, uint8_t fallback)
 {
     nvs_handle_t h;
-    uint8_t v = 0;
+    uint8_t v = fallback;
     if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
-        if (nvs_get_u8(h, KEY_GUIDE, &v) != ESP_OK) {
-            v = 0;
+        if (nvs_get_u8(h, key, &v) != ESP_OK) {
+            v = fallback;
         }
         nvs_close(h);
     }
-    return v != 0;
+    return v;
 }
 
-static esp_err_t write_guide(nvs_handle_t h, uint32_t unused_a, uint32_t unused_b, uint32_t unused_c)
+static const char *s_u8_key;   // the key write_u8 writes (save() passes numbers only); LVGL task only
+
+static esp_err_t write_u8(nvs_handle_t h, uint32_t v, uint32_t unused_b, uint32_t unused_c)
 {
-    (void)unused_a;
     (void)unused_b;
     (void)unused_c;
-    return nvs_set_u8(h, KEY_GUIDE, 1);
+    return nvs_set_u8(h, s_u8_key, (uint8_t)v);
 }
 
-void settings_save_guide_seen(void)
+void settings_save_u8(const char *key, uint8_t value)
 {
-    save("guide", write_guide, 0, 0, 0);
-    ESP_LOGI(TAG, "guide marked as seen");
+    s_u8_key = key;
+    save(key, write_u8, value, 0, 0);
+    ESP_LOGI(TAG, "%s = %u saved", key, (unsigned)value);
 }

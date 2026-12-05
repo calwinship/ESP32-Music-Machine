@@ -68,7 +68,7 @@ static const char *TAG = "ui";
 #define COL_HINT          lv_color_hex(0x5A5A5A)
 #define COL_RING_BG       lv_color_hex(0x262626)
 // Palette "Sea glass" (user's choice, 2026-12-03). Text on a button filled with one of these is black (COL_BG).
-#define COL_ACCENT        lv_color_hex(0x5EE6C8)   // mint: list ring on tunes, Set button, guide
+#define COL_ACCENT        lv_color_hex(0x5EE6C8)   // mint: list ring on tunes, Set button
 #define COL_VOLUME        lv_color_hex(0xC792FF)   // lilac: "Volume n" while in volume mode
 #define COL_SETTINGS      lv_color_hex(0xA0A8FF)   // periwinkle: menu pages (list ring, icons, Audio output page)
 #define COL_BATT          lv_color_hex(0x6A6A6A)   // battery outline: subtle
@@ -101,12 +101,11 @@ static lv_obj_t **s_rows;           // the real pages (the column also holds two
 static player_tune_brief_t *s_briefs;
 static bool *s_list_set;            // per tune: Set chosen on its page (only for tunes with a partner)
 static uint16_t s_list_playing;     // the tune playing when the list was opened
-// Rows 0..s_tune_rows-1 are tunes, then the menu pages: Shuffle, Audio output, the guide.
+// Rows 0..s_tune_rows-1 are tunes, then the menu pages: Shuffle, Audio output.
 static uint16_t s_tune_rows;
 #define ROW_SHUFFLE  (s_tune_rows)
 #define ROW_SPEAKER  (s_tune_rows + 1u)
-#define ROW_GUIDE    (s_tune_rows + 2u)
-#define MENU_ROWS    3u
+#define MENU_ROWS    2u
 static uint16_t s_row_count;
 static int32_t s_spot_row = -1;     // page the list ring was last drawn for
 static bool s_list_open;
@@ -118,9 +117,6 @@ static int32_t s_list_pos;          // knob: unwrapped position in px (row r at 
 static int32_t s_list_target;       // knob: unwrapped row it is animating to
 static bool s_press_while_moving;   // this touch landed on a moving list: it stops it, it doesn't choose
 static bool s_list_gesture;         // this touch on the list became a swipe: not a tap
-
-static lv_obj_t *s_guide;
-static bool s_guide_open;
 
 static lv_obj_t *s_spk, *s_spk_main, *s_spk_scan;              // Audio output page and its two views
 static lv_obj_t *s_spk_seg[2], *s_spk_note, *s_spk_jack;         // main view: Jack | Bluetooth, link down, jack info
@@ -229,82 +225,6 @@ static void slide(lv_obj_t *layer, bool in)
     lv_anim_set_values(&a, in ? 60 : 0, in ? 0 : 60);
     lv_anim_set_ready_cb(&a, NULL);
     lv_anim_start(&a);
-}
-
-// ---- guide --------------------------------------------------------------------------------------------------
-static void guide_close(void)
-{
-    if (!s_guide_open) {
-        return;
-    }
-    s_guide_open = false;
-    slide(s_guide, false);
-    ESP_LOGI(TAG, "guide closed");
-    if (!settings_guide_seen()) {
-        settings_save_guide_seen();
-    }
-}
-
-static void guide_open(const char *why)
-{
-    lv_obj_clear_flag(s_guide, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(s_guide);
-    slide(s_guide, true);
-    s_guide_open = true;
-    ESP_LOGI(TAG, "guide shown (%s)", why);
-}
-
-static void guide_event(lv_event_t *e)
-{
-    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {   // a tap anywhere closes it (and doesn't reach the player)
-        guide_close();
-    }
-}
-
-static void guide_build(void)
-{
-    static const struct {
-        const char *what, *does;
-    } k_rows[] = {
-        {"Tap", "play / pause"},
-        {"Double-tap", "start this speed again"},
-        {"Turn the knob", "back / forward 2 s"},
-        {"Hold", "volume: turn the knob"},
-        {"Slow - Fast", "tap a speed to play it"},
-        {"", "all tunes"},                 // left column: the list icon
-        {"Swipe right", "go back"},
-    };
-    s_guide = lv_obj_create(s_scr);
-    lv_obj_remove_style_all(s_guide);
-    lv_obj_set_size(s_guide, BSP_LCD_H_RES, BSP_LCD_V_RES);
-    lv_obj_set_style_bg_color(s_guide, COL_BG, 0);
-    lv_obj_set_style_bg_opa(s_guide, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(s_guide, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(s_guide, guide_event, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *h = label(s_guide, UI_FONT_TEXT, COL_ACCENT, -120);
-    lv_label_set_text(h, "How to use");
-    const int n = (int)(sizeof(k_rows) / sizeof(k_rows[0]));
-    for (int i = 0; i < n; i++) {
-        lv_coord_t y = (lv_coord_t)(-80 + i * 27);
-        if (k_rows[i].what[0]) {
-            lv_obj_t *w = lv_label_create(s_guide);
-            lv_obj_set_style_text_font(w, UI_FONT_SMALL, 0);
-            lv_obj_set_style_text_color(w, COL_ACCENT, 0);
-            lv_label_set_text(w, k_rows[i].what);
-            lv_obj_align(w, LV_ALIGN_RIGHT_MID, -(BSP_LCD_H_RES / 2 + 30), y);
-        } else {
-            list_icon(s_guide, COL_ACCENT, LV_ALIGN_RIGHT_MID, -(BSP_LCD_H_RES / 2 + 30), y, false);
-        }
-        lv_obj_t *d = lv_label_create(s_guide);
-        lv_obj_set_style_text_font(d, UI_FONT_SMALL, 0);
-        lv_obj_set_style_text_color(d, COL_TEXT, 0);
-        lv_label_set_text(d, k_rows[i].does);
-        lv_obj_align(d, LV_ALIGN_LEFT_MID, BSP_LCD_H_RES / 2 - 18, y);
-    }
-    lv_obj_t *f = label(s_guide, UI_FONT_SMALL, COL_HINT, 122);
-    lv_label_set_text(f, "Tap to close");
-    lv_obj_add_flag(s_guide, LV_OBJ_FLAG_HIDDEN);
 }
 
 // ---- Audio output page ----------------------------------------------------------------------------------------
@@ -852,7 +772,7 @@ static void spk_build(void)
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
 // or turn the knob to move; the ring shows where you are in the list (accent on tunes, menu colour on the menu pages). After the
-// tunes, the menu pages: Shuffle, Audio output, then the guide. The list is endless: after the guide comes the first
+// tunes, the menu pages: Shuffle, Audio output. The list is endless: after Audio output comes the first
 // tune again, both ways (logic/list_wrap.h: a copy of the last page sits above the first, and of the first below
 // the last).
 static void list_restyle(void)
@@ -930,23 +850,6 @@ static lv_obj_t *list_page(uint16_t i)
         lv_obj_set_user_data(sub, (void *)2);   // marks the line list_open rewrites (where the sound goes)
         return page;
     }
-    if (i == ROW_GUIDE) {   // the guide: a ring with a "?" where a tune's icon goes
-        lv_obj_t *help = plain(page);
-        lv_obj_set_size(help, 50, 50);
-        lv_obj_align(help, LV_ALIGN_CENTER, 0, ICON_Y);
-        lv_obj_set_style_radius(help, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(help, 3, 0);
-        lv_obj_set_style_border_color(help, COL_SETTINGS, 0);
-        lv_obj_set_style_border_opa(help, LV_OPA_COVER, 0);
-        lv_obj_t *q = lv_label_create(help);
-        lv_obj_set_style_text_font(q, UI_FONT_TEXT, 0);
-        lv_obj_set_style_text_color(q, COL_SETTINGS, 0);
-        lv_label_set_text(q, "?");
-        lv_obj_center(q);
-        lv_label_set_text(label(page, UI_FONT_TEXT, COL_TEXT, TITLE_Y), "How to use");
-        lv_label_set_text(label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y), "the controls");
-        return page;
-    }
     const player_tune_brief_t *b = &s_briefs[i];
 #if UI_HAVE_ICONS
     lv_color_t c = lv_color_hex(b->colour);   // the tune's colour is on its icon only
@@ -998,7 +901,7 @@ static bool list_build(uint16_t tunes)
         return false;
     }
     s_tune_rows = tunes;
-    s_row_count = (uint16_t)(tunes + MENU_ROWS);   // + Shuffle, Audio output, guide
+    s_row_count = (uint16_t)(tunes + MENU_ROWS);   // + Shuffle, Audio output
     for (uint16_t i = 0; i < tunes; i++) {   // cache: tune_index_get walks the index from the start each time
         if (!player_tune_brief(i, &s_briefs[i])) {
             strlcpy(s_briefs[i].title, "?", sizeof(s_briefs[i].title));
@@ -1147,11 +1050,6 @@ static void row_event(lv_event_t *e)
             spk_open();
             return;
         }
-        if (i == ROW_GUIDE) {
-            list_close("guide chosen", false);
-            guide_open("from the list");
-            return;
-        }
         player_status_t st;
         player_status_get(&st);
         bool set = s_list_set[i] && s_briefs[i].partner >= 0;
@@ -1234,7 +1132,7 @@ static void timeline_event(lv_event_t *e)
         break;
     case LV_EVENT_CLICKED: {
         lv_indev_t *indev = lv_indev_get_act();
-        if (s_tl_gesture || s_list_open || s_guide_open || !indev || s_tl_count == 0) {
+        if (s_tl_gesture || s_list_open || !indev || s_tl_count == 0) {
             break;
         }
         lv_point_t p;
@@ -1392,7 +1290,7 @@ static void title_check_fit(uint16_t tunes)
 static void screen_event(lv_event_t *e)
 {
     // Only touches on the main screen itself: not ones bubbling up from the list, the scale or a button.
-    if (s_list_open || s_guide_open || s_spk_open || lv_event_get_target(e) != s_scr) {
+    if (s_list_open || s_spk_open || lv_event_get_target(e) != s_scr) {
         return;
     }
     switch (lv_event_get_code(e)) {
@@ -1422,7 +1320,7 @@ static void screen_event(lv_event_t *e)
 
 static void list_button_event(lv_event_t *e)
 {
-    if (lv_event_get_code(e) == LV_EVENT_CLICKED && !s_list_open && !s_guide_open && !s_spk_open) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED && !s_list_open && !s_spk_open) {
         list_open();
     }
 }
@@ -1491,8 +1389,6 @@ static void controls_poll(lv_timer_t *t)
         if (delta) {
             spk_knob(delta);
         }
-    } else if (s_guide_open) {
-        // knob does nothing while the guide is up
     } else if (s_list_open) {
         if (delta) {
             list_knob(delta);
@@ -1806,7 +1702,6 @@ void ui_start(int32_t volume)
     if (settings_resume(&id, &ms, &set)) {
         resume_saver_init(&s_saver, lv_tick_get(), id, ms, set);   // don't rewrite what NVS already holds
     }
-    bool guide_seen = settings_guide_seen();
     if (!bsp_display_lock(-1)) {
         return;
     }
@@ -1844,12 +1739,6 @@ void ui_start(int32_t volume)
 
     build_list();
     spk_build();
-    guide_build();
-    if (!guide_seen) {
-        lv_obj_clear_flag(s_guide, LV_OBJ_FLAG_HIDDEN);   // first start: no slide, it's the first thing drawn
-        s_guide_open = true;
-        ESP_LOGI(TAG, "guide shown (first start)");
-    }
 
     lv_timer_t *refresh = lv_timer_create(ui_refresh, UI_REFRESH_MS, NULL);
     lv_timer_ready(refresh);   // first run right away

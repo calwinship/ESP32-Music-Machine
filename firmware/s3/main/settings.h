@@ -1,4 +1,5 @@
-// Settings kept in NVS (namespace "player"): volume, where to resume, whether the guide was seen. NVS is never touched by ./sync-tunes.
+// Settings kept in NVS (namespace "player"): volume, where to resume, and the one-byte settings (SETTING_* keys).
+// NVS is never touched by ./sync-tunes. (An old "guide_seen" key may still be there: unused since 2026-12-05.)
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,5 +11,10 @@ void settings_save_volume(int32_t volume);
 // the set). False if never saved.
 bool settings_resume(uint32_t *tune_id, uint32_t *position_ms, bool *set);
 void settings_save_resume(uint32_t tune_id, uint32_t position_ms, bool set);
-bool settings_guide_seen(void);                             // false until settings_save_guide_seen()
-void settings_save_guide_seen(void);
+// One-byte settings (NVS keys are at most 15 characters). settings_u8 returns `fallback` if unset.
+#define SETTING_DEF_SPEED "def_speed"   // speed a chosen tune starts at: logic/autoplay.h SPEED_PREF_*
+#define SETTING_KNOB_MODE "knob_mode"   // 0 = turn seeks, hold = volume; 1 = turn sets volume, hold = seek
+#define SETTING_BRIGHT    "bright"      // backlight level, logic/screen.h
+#define SETTING_AUTOPLAY  "autoplay"    // logic/autoplay.h autoplay_mode_t
+uint8_t settings_u8(const char *key, uint8_t fallback);
+void settings_save_u8(const char *key, uint8_t value);

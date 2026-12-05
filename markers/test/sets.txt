@@ -1,0 +1,2 @@
+# Test set (small library for quick checks on the board): ./sync-tunes --library test
+The Wedding Polka + The Prelude Polka

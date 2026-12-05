@@ -240,8 +240,8 @@ Drivers stay thin, and `main/` wires the two together.
 | `player_task_tap / _seek / _play_speed / _restart_speed / _select_tune` | Commands to the player; safe from any task |
 | `player_status_get` | A consistent snapshot for the screen: tune, time, speed, progress, state |
 | `player_tune_brief` | Title, colour, icon, length and number of speeds of any tune (for the list) |
-| `ui_start` | Builds the tune screen, timeline ring, tune list and guide, and routes touch and knob |
-| `settings_*` | Volume, resume point and "guide seen", kept in NVS (flash that survives power-off and re-syncs) |
+| `ui_start` | Builds the tune screen, timeline ring and tune list, and routes touch and knob |
+| `settings_*` | Volume, resume point and one-byte settings, kept in NVS (flash that survives power-off and re-syncs) |
 
 **Board drivers (`components/bsp/`)**
 
