@@ -21,9 +21,9 @@ latin1=0x20-0x7E,0xA0-0xFF
   --font "$SRC/FontAwesome5-Solid+Brands+Regular.woff" -r 0xF00B,0xF04B,0xF04C -o "$OUT/font_text_20.c"
 "${CONV[@]}" "${common[@]}" --size 14 --font "$SRC/Montserrat-Medium.ttf" -r "$latin1" \
   -o "$OUT/font_text_14.c"
-# Elapsed time: digits and colon only.
-"${CONV[@]}" "${common[@]}" --size 64 --font "$SRC/Montserrat-Medium.ttf" --symbols "0123456789:" \
-  -o "$OUT/font_time_64.c"
+# Elapsed time: digits and colon only (40 px since 2026-12-05: "make time smaller").
+"${CONV[@]}" "${common[@]}" --size 40 --font "$SRC/Montserrat-Medium.ttf" --symbols "0123456789:" \
+  -o "$OUT/font_time_40.c"
 
 # Tune icons (tools/icons.txt), 56 px: shown above the title in the tune's colour.
 icons=$(grep -v '^#' "$ROOT/tools/icons.txt" | awk 'NF==2 {printf "%s0x%s", sep, $2; sep=","}')

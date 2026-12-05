@@ -1071,7 +1071,7 @@ def recording_artist(path):
 # channel is needed) and store it as an LVGL 8 "true colour" image: a 4-byte header, then RGB565 pixels with the two
 # bytes of each swapped (the firmware runs LVGL with LV_COLOR_16_SWAP). The thin ring round it is drawn by the board.
 
-IMAGE_SIZE = 112             # px across (preview: --preview-images shows 96, 112 and 128 to choose from)
+IMAGE_SIZE = 96              # px across (user's choice from the preview, 2026-12-05; firmware: PIC_Y slot)
 IMAGE_SIZES = (96, 112, 128)
 LV_IMG_CF_TRUE_COLOR = 4
 IMAGE_CACHE = BUILD / 'images'
@@ -1577,10 +1577,28 @@ name: {library_title(name)}
     return 0
 
 
+PIC_Y = -74   # firmware/s3/main/ui.c PIC_Y: centre of the picture slot (y from the screen centre, down = +)
+# ui.c layout_stack: the column under the picture (line heights of the board's fonts: 20 px text, 14 px, 40 px time)
+TITLE_TOP, GAP_ARTIST, GAP_TIME, GAP_SUB, STACK_BOTTOM = -8, 2, 14, 6, 116
+LINE_TEXT, LINE_SMALL, LINE_TIME = 25, 18, 29
+
+
 def image_centre_y(size):
-    """Where the board puts a picture (y of its centre from the screen centre, down = +): its bottom where the colour
-    icon's bottom is (-48), so the title and everything under it stay where they are. Same rule as ui.c."""
-    return -48 - size // 2
+    """Where the board puts a picture: centred in the slot at PIC_Y, whatever its size. Same as ui.c."""
+    return PIC_Y
+
+
+def layout_stack(lines, artist):
+    """ui.c layout_stack: centre y of the title, artist, time and speed name for a title of `lines` lines."""
+    lines = max(1, min(2, lines))
+    below = TITLE_TOP + lines * LINE_TEXT + (GAP_ARTIST + LINE_SMALL if artist else 0)
+    gap, over = GAP_TIME, below + GAP_TIME + LINE_TIME + GAP_SUB + LINE_SMALL - STACK_BOTTOM
+    if over > 0:
+        g = min(over, GAP_TIME - 4)
+        gap, over = gap - g, over - g
+    over = max(over, 0)
+    return (TITLE_TOP + lines * LINE_TEXT // 2 - over, TITLE_TOP + lines * LINE_TEXT + GAP_ARTIST + LINE_SMALL // 2 - over,
+            below + gap + LINE_TIME // 2 - over, below + gap + LINE_TIME + GAP_SUB + LINE_SMALL // 2 - over)
 
 
 def write_preview(libs, out_dir):
@@ -1607,11 +1625,14 @@ def write_preview(libs, out_dir):
     def screen(lib, t, size):
         cy = 180 + image_centre_y(size)
         col = f'#{colour_of[id(t)]:06X}'
+        lines = 1 if len(t.title) <= 26 else 2   # roughly where the board's 20 px font wraps at 280 px
+        ty, ay, my, sy = layout_stack(lines, bool(t.artist))
         reach = 180 - (cy - size // 2 - 4)   # how far the ring round the picture reaches from the centre
         warn = (f'<div class="warn">ring {reach} px from the centre: overlaps the timeline ring (170)</div>'
                 if reach > 168 else
                 f'<div class="warn">reaches the battery icon (shown only on battery)</div>' if reach > 150 else '')
-        artist = f'<div class="artist">{html.escape(t.artist)}</div>' if t.artist else ''
+        artist = (f'<div class="artist" style="top:{180 + ay - LINE_SMALL // 2}px">{html.escape(t.artist)}</div>'
+                  if t.artist else '')
         return f'''<figure><div class="scr">
 <svg width="360" height="360" class="ring"><circle cx="180" cy="180" r="173" fill="none" stroke="#262626"
  stroke-width="6"/><path d="M180 7 A173 173 0 0 1 329.8 266.5" fill="none" stroke="#4C8DFF" stroke-width="6"
@@ -1619,10 +1640,10 @@ def write_preview(libs, out_dir):
 <div class="batt" style="top:{180 - 157 - 6}px"></div>
 <img src="{t.tune_id:08x}-{size}.png" width="{size}" height="{size}" style="left:{180 - size // 2}px;top:{cy - size // 2}px">
 <div class="pic-ring" style="left:{180 - size // 2 - 4}px;top:{cy - size // 2 - 4}px;width:{size + 4}px;height:{size + 4}px;border-color:{col}"></div>
-<div class="title" style="top:{180 - 26 - (6 if t.artist else 0) - 12}px">{html.escape(t.title)}{artist}</div>
-<div class="time" style="top:{180 + 34 - 32}px">1:23</div>
-<div class="sub" style="top:{180 + 78 - 9}px">Slow</div>
-<div class="auto" style="top:{180 + 118 - 10}px">&#x23ED;</div>
+<div class="title" style="top:{180 + ty - lines * LINE_TEXT // 2}px">{html.escape(t.title)}</div>{artist}
+<div class="time" style="top:{180 + my - LINE_TIME // 2 - 6}px">1:23</div>
+<div class="sub" style="top:{180 + sy - LINE_SMALL // 2}px">Slow</div>
+<div class="auto" style="top:{180 + 130 - 10}px">&#x23ED;</div>
 </div><figcaption>{size} px{" (now)" if size == IMAGE_SIZE else ""}</figcaption>{warn}</figure>'''
 
     sections = []
@@ -1641,9 +1662,10 @@ h1{{font-size:20px}} h2{{font-size:17px;margin-top:32px}} .note{{max-width:760px
 .scr>*{{position:absolute}} .ring{{left:0;top:0}}
 .pic-ring{{border:2px solid;border-radius:50%}}
 .batt{{left:168px;width:22px;height:12px;border:1px solid #6A6A6A;border-radius:3px;opacity:.6}}
-.title{{left:40px;width:280px;text-align:center;font-size:20px;color:#F2F2F2;line-height:24px}}
-.artist{{font-size:14px;color:#8C8C8C;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.time{{left:0;width:360px;text-align:center;font-size:56px;color:#F2F2F2;line-height:64px;font-weight:500}}
+.title{{left:40px;width:280px;text-align:center;font-size:20px;color:#F2F2F2;line-height:25px}}
+.artist{{left:40px;width:280px;text-align:center;font-size:14px;color:#8C8C8C;line-height:18px;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis}}
+.time{{left:0;width:360px;text-align:center;font-size:40px;color:#F2F2F2;line-height:40px;font-weight:500}}
 .sub{{left:0;width:360px;text-align:center;font-size:14px;color:#4C8DFF}}
 .auto{{left:0;width:360px;text-align:center;font-size:20px;color:#5A5A5A}}
 </style>

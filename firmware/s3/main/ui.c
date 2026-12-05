@@ -40,22 +40,25 @@ static const char *TAG = "ui";
 #define RING_INNER_R      170    // inner edge of the perimeter ring (352 px arc, 6 px wide)
 
 // Tune screen layout (the list pages use the same positions). y offsets from the centre.
-#define ICON_Y            -76
-#define TITLE_Y           -26
+// One clean column (user, 2026-12-05: "bring things down, make time smaller, make it look clean"): the picture (or
+// icon) in a 96 px slot, then the title, the artist, the time, the speed name, each right under the one before
+// (layout_stack), and the auto-play button at the bottom. The list pages use the same slot and title position, so
+// choosing a tune fades from one to the other without anything jumping.
+#define PIC_Y             -74    // centre of the picture slot: 96 px picture -122..-26, its ring to -126
+#define ICON_Y            PIC_Y  // the colour icon (56 px glyph) sits in the same slot when there is no picture
+#define PIC_RING          4      // the ring round a picture: this far out, 2 px wide, in the tune's colour
+#define TITLE_TOP         -8     // top of the title box (1 or 2 lines)
 #define TITLE_W           280    // at most 2 lines; checked against the disc at boot (title_check_fit)
 #define TITLE_SAFE_R      160    // no title corner further than this from the centre
-#define ARTIST_LIFT       6      // a tune with an artist: the title moves up this much, the artist line goes under it
-#define TIME_Y            34
-#define SUB_Y             78
-#define PAUSE_Y           -122
-#define PIC_BOTTOM        -48    // a tune's picture sits with its bottom where the icon's is (tools/sync_tunes.py)
-#define PIC_RING          4      // the ring round a picture: this far out, 2 px wide, in the tune's colour
-// Tune list pages: no length (user, 2026-12-03: too crowded), so the sub line sits right under the title, and a
-// paired tune's Single | Set sits below it, sized like the Audio output page's Jack | Bluetooth.
-#define LIST_SUB_Y        16     // just below a 2-line title (its box ends at -2)
-#define SET_PILL_Y        64     // 270 x 60: 34..94 from the centre, corners 164 px out (inside the ring's 170)
-#define SET_PILL_W        270
-#define SET_PILL_H        60
+#define GAP_ARTIST        2      // title -> artist (home) or sub line (list pages)
+#define GAP_TIME          14     // -> time; shrinks (down to 4) when a long title + artist need the room
+#define GAP_SUB           6      // time -> speed name
+#define STACK_BOTTOM      116    // the speed name ends by here (the auto-play symbol starts at 120)
+// Tune list pages: under the title the sub line (artist, "Now playing", "then <partner>", n speeds), then a paired
+// tune's Single | Set, sized like the Audio output page's Jack | Bluetooth (rounded, so its corners stay in the disc).
+#define SET_PILL_GAP      12
+#define SET_PILL_W        250
+#define SET_PILL_H        52
 
 // Timeline ring: the whole tune round the edge, one segment per speed.
 #define TL_GAP_D10        40     // 4 degrees between segments
@@ -85,6 +88,10 @@ static const char *TAG = "ui";
 #else
 #define SEP "  \xC2\xB7  "   // middle dot (Latin-1, in the generated font)
 #endif
+
+typedef struct {
+    lv_coord_t title, artist, time, sub;   // centre y (from the screen centre) of each line of the column
+} layout_t;
 
 static lv_color_t speed_colour(uint8_t index, uint8_t count) { return lv_color_hex(speed_rgb(index, count)); }
 
@@ -157,9 +164,9 @@ static uint8_t s_autoplay;          // auto-play mode (NVS), the button at the b
 static lv_obj_t *s_auto_btn, *s_auto_icon;
 static uint32_t s_auto_changed_ms;  // the line under the time names the new mode for AUTO_HINT_MS
 #define AUTO_HINT_MS 2000
-#define AUTO_BTN_Y   118            // where the list button was: 104 x 60, 88..148 below the centre
+#define AUTO_BTN_Y   130            // bottom of the column: symbol 120..140; touch area 104 x 40
 #define AUTO_BTN_W   104
-#define AUTO_BTN_H   60
+#define AUTO_BTN_H   40
 static player_status_t s_shown;
 static bool s_revealed;
 static uint32_t s_start_ms;
@@ -1067,7 +1074,7 @@ static void pic_show(lv_obj_t *icon, lv_obj_t *img, lv_obj_t *ring, const lv_img
         }
         return;
     }
-    lv_coord_t d = (lv_coord_t)pic->header.w, cy = (lv_coord_t)(PIC_BOTTOM - d / 2);
+    lv_coord_t d = (lv_coord_t)pic->header.w, cy = PIC_Y;   // centred in the slot (tools/sync_tunes.py IMAGE_SIZE)
     lv_img_set_src(img, pic);
     lv_obj_align(img, LV_ALIGN_CENTER, 0, cy);
     lv_obj_set_size(ring, d + 2 * PIC_RING, d + 2 * PIC_RING);
@@ -1110,6 +1117,8 @@ static uint32_t s_pick_input_ms;
 
 static void list_open(uint8_t li);
 static lv_obj_t *title_label(lv_obj_t *parent);
+static int title_lines(const char *shown, lv_coord_t *width);
+static layout_t layout_stack(int lines, bool artist);
 
 static void pick_close(const char *why)
 {
@@ -1174,7 +1183,9 @@ static void pick_build(uint8_t count, uint8_t playing)
         text_for_font(shown, sizeof(shown), lib.name[0] ? lib.name : "Tunes");
         lv_obj_t *t = title_label(page);
         lv_label_set_text(t, shown);
-        lv_obj_t *sub = label(page, UI_FONT_SMALL, li == playing ? COL_TEXT : COL_DIM, LIST_SUB_Y);
+        layout_t lay = layout_stack(title_lines(shown, NULL), true);
+        lv_obj_align(t, LV_ALIGN_CENTER, 0, lay.title);
+        lv_obj_t *sub = label(page, UI_FONT_SMALL, li == playing ? COL_TEXT : COL_DIM, lay.artist);
         lv_label_set_text_fmt(sub, "%u tune%s%s", (unsigned)lib.count, lib.count == 1 ? "" : "s",
                               li == playing ? SEP "playing" : "");
         lv_obj_set_user_data(sub, (void *)1);
@@ -1335,6 +1346,8 @@ static void list_close(const char *why, bool slide_back)
 static void row_event(lv_event_t *e);
 static void set_pill_event(lv_event_t *e);
 static lv_obj_t *title_label(lv_obj_t *parent);
+static int title_lines(const char *shown, lv_coord_t *width);
+static layout_t layout_stack(int lines, bool artist);
 
 // A tune page's line under the title when it isn't playing or a set: its artist, else how many speeds it has.
 static void list_sub_default(lv_obj_t *sub, const player_tune_brief_t *b)
@@ -1375,7 +1388,10 @@ static lv_obj_t *list_page(uint16_t i)
     text_for_font(shown, sizeof(shown), b->title);
     lv_obj_t *t = title_label(page);
     lv_label_set_text(t, shown);
-    lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, LIST_SUB_Y);
+    int lines = title_lines(shown, NULL);
+    layout_t lay = layout_stack(lines, true);   // the sub line where the home screen has the artist
+    lv_obj_align(t, LV_ALIGN_CENTER, 0, lay.title);
+    lv_obj_t *sub = label(page, UI_FONT_SMALL, COL_DIM, lay.artist);
     lv_obj_set_user_data(sub, (void *)1);   // marks the line list_open rewrites ("Now playing")
     lv_obj_set_width(sub, 280);             // "then <partner>" can be long: cut with "..." inside the circle
     lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
@@ -1383,7 +1399,9 @@ static lv_obj_t *list_page(uint16_t i)
     if (b->partner >= 0) {   // it has a partner in a set of two: Single | Set at the bottom
         lv_obj_t *pill = plain(page);
         lv_obj_set_size(pill, SET_PILL_W, SET_PILL_H);
-        lv_obj_align(pill, LV_ALIGN_CENTER, 0, SET_PILL_Y);
+        lv_obj_align(pill, LV_ALIGN_CENTER, 0,
+                     (lv_coord_t)(lay.artist + lv_font_get_line_height(UI_FONT_SMALL) / 2 + SET_PILL_GAP +
+                                  SET_PILL_H / 2));
         lv_obj_set_style_radius(pill, SET_PILL_H / 2, 0);
         lv_obj_set_style_bg_color(pill, COL_RING_BG, 0);
         lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
@@ -1658,10 +1676,10 @@ static void timeline_show(uint8_t speed, uint32_t position_ms)
     }
 }
 
-// Title box: centred, wraps, at most 2 lines.
+// Title box: centred, wraps, at most 2 lines. Its y comes from layout_stack.
 static lv_obj_t *title_label(lv_obj_t *parent)
 {
-    lv_obj_t *t = label(parent, UI_FONT_TEXT, COL_TEXT, TITLE_Y);
+    lv_obj_t *t = label(parent, UI_FONT_TEXT, COL_TEXT, TITLE_TOP);
     lv_obj_set_width(t, TITLE_W);
     lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_max_height(t, 2 * lv_font_get_line_height(UI_FONT_TEXT), 0);
@@ -1677,24 +1695,38 @@ static int title_lines(const char *shown, lv_coord_t *width)
     if (width) {
         *width = sz.x;
     }
-    return (sz.y + lh - 1) / lh;
+    int n = (sz.y + lh - 1) / lh;
+    return n < 1 ? 1 : n;
 }
 
-// Where the title's centre goes, and (with an artist) the artist line's centre: right under the title as wrapped.
-static lv_coord_t title_y(bool artist) { return artist ? TITLE_Y - ARTIST_LIFT : TITLE_Y; }
-static lv_coord_t artist_y(const char *shown_title)
+// The column under the picture, top down: title (1 or 2 lines), artist (if any), time, speed name. Centre y of
+// each. A long title with an artist needs more room: the gap above the time shrinks first, then the column moves up.
+static layout_t layout_stack(int lines, bool artist)
 {
-    int lines = title_lines(shown_title, NULL);
-    lv_coord_t h = (lv_coord_t)((lines > 2 ? 2 : lines) * lv_font_get_line_height(UI_FONT_TEXT));
-    return (lv_coord_t)(title_y(true) + h / 2 + lv_font_get_line_height(UI_FONT_SMALL) / 2);
+    int32_t lt = lv_font_get_line_height(UI_FONT_TEXT), ls = lv_font_get_line_height(UI_FONT_SMALL);
+    int32_t lm = lv_font_get_line_height(UI_FONT_TIME);
+    lines = lines > 2 ? 2 : lines < 1 ? 1 : lines;
+    int32_t below_title = TITLE_TOP + lines * lt + (artist ? GAP_ARTIST + ls : 0);
+    int32_t gap = GAP_TIME, over = below_title + gap + lm + GAP_SUB + ls - STACK_BOTTOM;
+    if (over > 0) {
+        int32_t g = over < GAP_TIME - 4 ? over : GAP_TIME - 4;
+        gap -= g;
+        over -= g;
+    }
+    over = over > 0 ? over : 0;
+    layout_t l;
+    l.title = (lv_coord_t)(TITLE_TOP + lines * lt / 2 - over);
+    l.artist = (lv_coord_t)(TITLE_TOP + lines * lt + GAP_ARTIST + ls / 2 - over);
+    l.time = (lv_coord_t)(below_title + gap + lm / 2 - over);
+    l.sub = (lv_coord_t)(below_title + gap + lm + GAP_SUB + ls / 2 - over);
+    return l;
 }
 
-// Evidence that every title fits: wrapped at TITLE_W, how many lines, and how far the box's corners reach from the
-// centre (the disc inside the ring has radius RING_INNER_R).
+// Evidence that every title fits: wrapped at TITLE_W, how many lines, how far the box's corners reach from the
+// centre (the disc inside the ring has radius RING_INNER_R), and where the column goes for 2-line titles.
 static void title_check_fit(uint16_t tunes)
 {
-    const lv_font_t *f = UI_FONT_TEXT;
-    lv_coord_t lh = lv_font_get_line_height(f);
+    lv_coord_t lh = lv_font_get_line_height(UI_FONT_TEXT);
     float worst = 0;
     int too_long = 0;
     char worst_title[TUNE_INDEX_MAX_TITLE + 1] = "";
@@ -1705,33 +1737,20 @@ static void title_check_fit(uint16_t tunes)
             continue;
         }
         text_for_font(shown, sizeof(shown), b.title);
-        lv_point_t sz;
-        int lines = title_lines(shown, &sz.x);
-        float h = (float)(lines > 2 ? 2 : lines) * lh;
-        float dx = sz.x / 2.0f, dy = -title_y(b.artist[0]) + h / 2.0f;   // the top corners are the far ones
-        if (b.artist[0]) {
-            char a[TUNE_INDEX_MAX_ARTIST + 1];
-            text_for_font(a, sizeof(a), b.artist);
-            lv_point_t asz;
-            lv_txt_get_size(&asz, a, UI_FONT_SMALL, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-            lv_coord_t ay = artist_y(shown);
-            ESP_LOGI(TAG,
-                     "artist \"%s\" under \"%s\" (%d line(s)): %d px wide%s, centre y %d, box %d..%d (time from %d)",
-                     b.artist, b.title, lines, (int)asz.x, asz.x > TITLE_W ? " (cut with ...)" : "", (int)ay,
-                     (int)(ay - lv_font_get_line_height(UI_FONT_SMALL) / 2),
-                     (int)(ay + lv_font_get_line_height(UI_FONT_SMALL) / 2),
-                     (int)(TIME_Y - lv_font_get_line_height(UI_FONT_TIME) / 2));
-        }
+        lv_coord_t w;
+        int lines = title_lines(shown, &w);
+        layout_t l = layout_stack(lines, b.artist[0] != 0);
+        int shown_lines = lines > 2 ? 2 : lines;
+        float dx = w / 2.0f, dy = l.title + shown_lines * lh / 2.0f;   // the bottom corners are the far ones now
         float r = sqrtf(dx * dx + dy * dy);
-        if (lines > 2) {
-            too_long++;
-        }
+        too_long += lines > 2;
         if (r > worst) {
             worst = r;
             strlcpy(worst_title, b.title, sizeof(worst_title));
         }
-        if (lines > 1 || strcmp(b.title, "Over the Water to Charlie") == 0) {
-            ESP_LOGI(TAG, "title \"%s\": %d line(s), %d px wide", b.title, lines, (int)sz.x);
+        if (lines > 1) {
+            ESP_LOGI(TAG, "title \"%s\": %d lines, %d px wide%s; title y %d, time y %d, speed y %d", b.title, lines,
+                     (int)w, b.artist[0] ? ", artist" : "", l.title, l.time, l.sub);
         }
     }
     ESP_LOGI(TAG, "titles: %u checked, %d over 2 lines; farthest corner %.0f px (\"%s\"), limit %d, disc %d",
@@ -2123,12 +2142,15 @@ static void ui_refresh(lv_timer_t *t)
         text_for_font(buf, sizeof(buf), st.title);
         lv_label_set_text(s_title, buf);
         bool has_artist = st.artist[0] != '\0';
-        lv_obj_align(s_title, LV_ALIGN_CENTER, 0, title_y(has_artist));
+        layout_t lay = layout_stack(title_lines(buf, NULL), has_artist);
+        lv_obj_align(s_title, LV_ALIGN_CENTER, 0, lay.title);
+        lv_obj_align(s_time, LV_ALIGN_CENTER, 0, lay.time);
+        lv_obj_align(s_sub, LV_ALIGN_CENTER, 0, lay.sub);
         if (has_artist) {
             char a[TUNE_INDEX_MAX_ARTIST + 1];
             text_for_font(a, sizeof(a), st.artist);
             lv_label_set_text(s_artist, a);
-            lv_obj_align(s_artist, LV_ALIGN_CENTER, 0, artist_y(buf));
+            lv_obj_align(s_artist, LV_ALIGN_CENTER, 0, lay.artist);
             lv_obj_clear_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
@@ -2146,11 +2168,8 @@ static void ui_refresh(lv_timer_t *t)
         s_pic_pin[0] = st.image[0] ? st.heard : -1;
         const lv_img_dsc_t *pic = st.image[0] ? pic_get(st.heard, st.image) : NULL;
         pic_show(s_icon, s_pic, s_pic_ring, pic, st.colour);
-        // Paused with a picture: the bars go on the picture's centre, on a dark disc so they show on any picture.
-        lv_coord_t py = pic ? (lv_coord_t)(PIC_BOTTOM - (lv_coord_t)pic->header.w / 2) : PAUSE_Y;
-        lv_obj_align(s_pause, LV_ALIGN_CENTER, 0, py);
-        lv_obj_align(s_pause_bg, LV_ALIGN_CENTER, 0, py);
-        lv_obj_set_style_bg_opa(s_pause_bg, pic ? LV_OPA_60 : LV_OPA_TRANSP, 0);
+        // Paused: the bars sit on the picture (or icon), on a dark disc so they show on anything.
+        lv_obj_set_style_bg_opa(s_pause_bg, pic ? LV_OPA_60 : LV_OPA_70, 0);
     }
     bool paused = st.state == PLAYER_PAUSED || st.state == PLAYER_ENDED;
     if (first || paused != (s_shown.state == PLAYER_PAUSED || s_shown.state == PLAYER_ENDED)) {
@@ -2317,15 +2336,15 @@ static void build_timeline(void)
 static void build_pause(void)
 {
     s_pause_bg = plain(s_scr);   // under the bars when they sit on a picture
-    lv_obj_set_size(s_pause_bg, 44, 44);
+    lv_obj_set_size(s_pause_bg, 48, 48);
     lv_obj_set_style_radius(s_pause_bg, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(s_pause_bg, COL_BG, 0);
     lv_obj_set_style_bg_opa(s_pause_bg, LV_OPA_TRANSP, 0);
-    lv_obj_align(s_pause_bg, LV_ALIGN_CENTER, 0, PAUSE_Y);
+    lv_obj_align(s_pause_bg, LV_ALIGN_CENTER, 0, PIC_Y);
     lv_obj_add_flag(s_pause_bg, LV_OBJ_FLAG_HIDDEN);
     s_pause = plain(s_scr);   // two rounded bars, shown while paused
     lv_obj_set_size(s_pause, 18, 20);
-    lv_obj_align(s_pause, LV_ALIGN_CENTER, 0, PAUSE_Y);
+    lv_obj_align(s_pause, LV_ALIGN_CENTER, 0, PIC_Y);
     for (int i = 0; i < 2; i++) {
         lv_obj_t *bar = plain(s_pause);
         lv_obj_set_size(bar, 6, 20);
@@ -2407,8 +2426,8 @@ void ui_start(int32_t volume)
     lv_obj_set_width(s_artist, TITLE_W);
     lv_label_set_long_mode(s_artist, LV_LABEL_LONG_DOT);
     lv_obj_add_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
-    s_time = label(s_scr, UI_FONT_TIME, COL_TEXT, TIME_Y);
-    s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, SUB_Y);
+    s_time = label(s_scr, UI_FONT_TIME, COL_TEXT, 0);   // placed by ui_refresh (layout_stack)
+    s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, 0);
     // Auto-play button (drawing only; home_tap handles its area): the mode's symbol.
     s_auto_btn = plain(s_scr);
     lv_obj_set_size(s_auto_btn, AUTO_BTN_W, AUTO_BTN_H);

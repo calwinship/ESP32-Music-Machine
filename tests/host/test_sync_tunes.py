@@ -426,8 +426,11 @@ class Pictures(unittest.TestCase):
 
     def test_placement_matches_the_firmware(self):
         ui = (HERE.parent.parent / 'firmware' / 's3' / 'main' / 'ui.c').read_text(encoding='utf-8')
-        bottom = int(re.search(r'#define PIC_BOTTOM\s+(-?\d+)', ui).group(1))
-        self.assertEqual(st.image_centre_y(112), bottom - 56)
+        self.assertEqual(st.PIC_Y, int(re.search(r'#define PIC_Y\s+(-?\d+)', ui).group(1)))
+        for name in ('TITLE_TOP', 'GAP_ARTIST', 'GAP_TIME', 'GAP_SUB', 'STACK_BOTTOM'):
+            self.assertEqual(getattr(st, name), int(re.search(rf'#define {name}\s+(-?\d+)', ui).group(1)), name)
+        self.assertEqual(st.image_centre_y(96), st.PIC_Y)
+        self.assertEqual(st.layout_stack(1, True), (4, 28, 65, 95))     # a typical tune of Dad's
 
     def test_image_source(self):
         with tempfile.TemporaryDirectory() as d:
