@@ -104,7 +104,9 @@ static lv_obj_t *s_list, *s_col, *s_list_arc;
 static lv_obj_t **s_rows;           // the real pages (the column also holds two copies: logic/list_wrap.h)
 static player_tune_brief_t *s_briefs;
 static bool *s_list_set;            // per tune: Set chosen on its page (only for tunes with a partner)
-static uint16_t s_list_playing;     // the tune playing when the list was opened
+static int32_t s_list_playing;      // row of the tune playing when the list was opened (-1: another library)
+static uint16_t s_list_first;       // the list shows one library: row r is tune s_list_first + r
+static int32_t s_list_lib = -1;     // the library the pages were built for (-1: none yet)
 // One row per tune (Shuffle is an auto-play mode on the home screen since 2026-12-05).
 static uint16_t s_tune_rows;
 #define MENU_ROWS    0u
@@ -1097,6 +1099,155 @@ static lv_obj_t *pic_ring(lv_obj_t *parent)
     return r;
 }
 
+// ---- library picker -------------------------------------------------------------------------------------------
+// With more than one library on the card (INDEX.BIN v5), swipe down opens this first: one page per library (its
+// name, how many tunes, "Playing" on the one playing), in the tune list's style. Knob or flick to move, tap to open
+// that library's tune list (on top of this; swipe right there comes back here), swipe right to go back home.
+static lv_obj_t *s_pick, *s_pick_col, *s_pick_arc;
+static bool s_pick_open;
+static uint8_t s_pick_count, s_pick_sel;
+static uint32_t s_pick_input_ms;
+
+static void list_open(uint8_t li);
+static lv_obj_t *title_label(lv_obj_t *parent);
+
+static void pick_close(const char *why)
+{
+    if (!s_pick_open) {
+        return;
+    }
+    s_pick_open = false;
+    slide(s_pick, false);
+    ESP_LOGI(TAG, "library picker closed (%s)", why);
+}
+
+static void pick_mark(void)
+{
+    uint8_t n = s_pick_count ? s_pick_count : 1;
+    int32_t span = 360 / n, start = s_pick_sel * 360 / n;
+    lv_arc_set_angles(s_pick_arc, (uint16_t)start, (uint16_t)((start + span) % 360));
+}
+
+static void pick_page_event(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_pick_input_ms = lv_tick_get();
+    } else if (code == LV_EVENT_CLICKED && s_pick_open) {   // no click after a drag that scrolled
+        uint8_t li = (uint8_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target(e));
+        s_pick_sel = li;
+        ESP_LOGI(TAG, "library %u chosen", (unsigned)li + 1u);
+        list_open(li);
+    }
+}
+
+static void pick_col_event(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_SCROLL || code == LV_EVENT_PRESSED) {
+        s_pick_input_ms = lv_tick_get();
+    }
+    if (code == LV_EVENT_SCROLL_END) {
+        int32_t i = (lv_obj_get_scroll_y(s_pick_col) + PAGE_H / 2) / PAGE_H;
+        s_pick_sel = (uint8_t)(i < 0 ? 0 : i >= s_pick_count ? s_pick_count - 1 : i);
+        pick_mark();
+    }
+}
+
+// Pages are made on first open: the libraries never change while the board runs.
+static void pick_build(uint8_t count, uint8_t playing)
+{
+    s_pick_count = count;
+    for (uint8_t li = 0; li < count; li++) {
+        tune_library_t lib;
+        if (!player_library(li, &lib)) {
+            continue;
+        }
+        lv_obj_t *page = lv_obj_create(s_pick_col);
+        lv_obj_remove_style_all(page);
+        lv_obj_set_size(page, BSP_LCD_H_RES, PAGE_H);
+        lv_obj_clear_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_user_data(page, (void *)(uintptr_t)li);
+        lv_obj_add_event_cb(page, pick_page_event, LV_EVENT_ALL, NULL);
+        lv_label_set_text(label(page, &lv_font_montserrat_48, COL_ACCENT, ICON_Y), LV_SYMBOL_DIRECTORY);
+        char shown[TUNE_INDEX_MAX_LIBNAME + 1];
+        text_for_font(shown, sizeof(shown), lib.name[0] ? lib.name : "Tunes");
+        lv_obj_t *t = title_label(page);
+        lv_label_set_text(t, shown);
+        lv_obj_t *sub = label(page, UI_FONT_SMALL, li == playing ? COL_TEXT : COL_DIM, LIST_SUB_Y);
+        lv_label_set_text_fmt(sub, "%u tune%s%s", (unsigned)lib.count, lib.count == 1 ? "" : "s",
+                              li == playing ? SEP "playing" : "");
+        lv_obj_set_user_data(sub, (void *)1);
+    }
+}
+
+static void pick_open(void)
+{
+    player_status_t st;
+    player_status_get(&st);
+    if (!s_pick_count) {
+        pick_build(st.library_count, st.library);
+    }
+    for (uint32_t c = 0; c < lv_obj_get_child_cnt(s_pick_col); c++) {   // "playing" on the library playing now
+        lv_obj_t *pg = lv_obj_get_child(s_pick_col, (int32_t)c);
+        uint8_t li = (uint8_t)(uintptr_t)lv_obj_get_user_data(pg);
+        tune_library_t lib;
+        for (uint32_t k = 0; player_library(li, &lib) && k < lv_obj_get_child_cnt(pg); k++) {
+            lv_obj_t *ch = lv_obj_get_child(pg, (int32_t)k);
+            if (lv_obj_get_user_data(ch) == (void *)1) {
+                lv_label_set_text_fmt(ch, "%u tune%s%s", (unsigned)lib.count, lib.count == 1 ? "" : "s",
+                                      li == st.library ? SEP "playing" : "");
+                lv_obj_set_style_text_color(ch, li == st.library ? COL_TEXT : COL_DIM, 0);
+            }
+        }
+    }
+    s_pick_sel = st.library < s_pick_count ? st.library : 0;
+    lv_obj_set_pos(s_pick, 0, 0);
+    lv_obj_clear_flag(s_pick, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_pick);
+    lv_obj_update_layout(s_pick);
+    lv_obj_scroll_to_y(s_pick_col, s_pick_sel * PAGE_H, LV_ANIM_OFF);
+    pick_mark();
+    swipe_back_init(&s_page_swipe);
+    slide_from(s_pick, true, FROM_TOP);
+    s_pick_open = true;
+    s_pick_input_ms = lv_tick_get();
+    ESP_LOGI(TAG, "library picker open (%u libraries)", (unsigned)s_pick_count);
+}
+
+static void pick_knob(int32_t delta)
+{
+    int32_t i = s_pick_sel + delta;
+    s_pick_sel = (uint8_t)(i < 0 ? 0 : i >= s_pick_count ? s_pick_count - 1 : i);
+    lv_obj_scroll_to_y(s_pick_col, s_pick_sel * PAGE_H, LV_ANIM_ON);
+    pick_mark();
+}
+
+static lv_obj_t *ring(lv_obj_t *parent);
+
+static void pick_build_layer(void)
+{
+    s_pick = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(s_pick);
+    lv_obj_set_size(s_pick, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_set_style_bg_color(s_pick, COL_BG, 0);
+    lv_obj_set_style_bg_opa(s_pick, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s_pick, LV_OBJ_FLAG_SCROLLABLE);
+    s_pick_arc = ring(s_pick);
+    s_pick_col = lv_obj_create(s_pick);
+    lv_obj_remove_style_all(s_pick_col);
+    lv_obj_set_size(s_pick_col, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_center(s_pick_col);
+    lv_obj_set_flex_flow(s_pick_col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_pick_col, LV_DIR_VER);
+    lv_obj_set_scroll_snap_y(s_pick_col, LV_SCROLL_SNAP_CENTER);
+    lv_obj_add_flag(s_pick_col, LV_OBJ_FLAG_SCROLL_ONE);
+    lv_obj_set_scrollbar_mode(s_pick_col, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(s_pick_col, pick_col_event, LV_EVENT_ALL, NULL);
+    lv_obj_move_foreground(s_pick_arc);
+    lv_obj_add_flag(s_pick, LV_OBJ_FLAG_HIDDEN);
+}
+
 // ---- tune list ----------------------------------------------------------------------------------------------
 // One tune per page, laid out exactly like the tune screen (its icon, title and glow in the same places), so
 // choosing one just fades the list away and the tune screen underneath looks the same. Scroll (one page per flick)
@@ -1134,7 +1285,8 @@ static void list_pictures(int32_t page)
                 ring = tag == (void *)6 ? ch : ring;
             }
             if (img && ring) {
-                pic_show(icon, img, ring, is_near ? pic_get(i, s_briefs[i].image) : NULL, s_briefs[i].colour);
+                pic_show(icon, img, ring, is_near ? pic_get(s_list_first + i, s_briefs[i].image) : NULL,
+                         s_briefs[i].colour);
             }
         }
     }
@@ -1248,8 +1400,24 @@ static lv_obj_t *list_page(uint16_t i)
     return page;
 }
 
-static bool list_build(uint16_t tunes)
+// Pages for library li (its tunes only). Pages of another library are deleted first.
+static bool list_build(uint8_t li)
 {
+    tune_library_t lib;
+    if (!player_library(li, &lib) || lib.count == 0) {
+        return false;
+    }
+    if (s_rows) {
+        s_pic_pin[1] = s_pic_pin[2] = s_pic_pin[3] = -1;
+        lv_obj_clean(s_col);   // the pages (and their pictures' image objects) go; cached pictures stay
+        free(s_rows);
+        free(s_briefs);
+        free(s_list_set);
+        s_rows = NULL;
+        s_list_lib = -1;
+    }
+    uint16_t tunes = lib.count;
+    s_list_first = lib.first;
     s_rows = calloc((size_t)tunes + MENU_ROWS, sizeof(*s_rows));
     s_briefs = heap_caps_calloc(tunes, sizeof(*s_briefs), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_list_set = calloc(tunes, sizeof(*s_list_set));
@@ -1265,12 +1433,16 @@ static bool list_build(uint16_t tunes)
     s_tune_rows = tunes;
     s_row_count = (uint16_t)(tunes + MENU_ROWS);   
     for (uint16_t i = 0; i < tunes; i++) {   // cache: tune_index_get walks the index from the start each time
-        if (!player_tune_brief(i, &s_briefs[i])) {
-            strlcpy(s_briefs[i].title, "?", sizeof(s_briefs[i].title));
-            s_briefs[i].colour = 0x8C8C8C;
-            s_briefs[i].partner = -1;
+        player_tune_brief_t *b = &s_briefs[i];
+        if (!player_tune_brief((uint16_t)(lib.first + i), b)) {
+            strlcpy(b->title, "?", sizeof(b->title));
+            b->colour = 0x8C8C8C;
+            b->partner = -1;
         }
+        // partner: a tune index -> a row (always in the same library, player_tune_brief)
+        b->partner = b->partner >= lib.first && b->partner - lib.first < tunes ? (int16_t)(b->partner - lib.first) : -1;
     }
+    s_list_lib = li;
     list_page((uint16_t)(s_row_count - 1u));   // copy of the last page, above the first (logic/list_wrap.h)
     for (uint16_t i = 0; i < s_row_count; i++) {
         s_rows[i] = list_page(i);
@@ -1300,7 +1472,7 @@ static void list_mark_pages(void)
             if (lv_obj_get_user_data(ch) != (void *)1) {
                 continue;
             }
-            if (i == s_list_playing) {
+            if ((int32_t)i == s_list_playing) {
                 lv_label_set_text(ch, "Now playing");
                 lv_obj_set_style_text_color(ch, COL_TEXT, 0);
                 continue;
@@ -1317,25 +1489,28 @@ static void list_mark_pages(void)
     }
 }
 
-static void list_open(void)
+static void list_open(uint8_t li)
 {
     player_status_t st;
     player_status_get(&st);
-    if (st.tune_count == 0 || (!s_rows && !list_build(st.tune_count))) {
+    if (st.tune_count == 0 || ((!s_rows || s_list_lib != li) && !list_build(li))) {
         return;
     }
-    s_list_sel = st.tune < s_tune_rows ? st.tune : 0;
+    int32_t row = (int32_t)st.tune - s_list_first;
+    bool here = row >= 0 && row < s_tune_rows;   // the tune playing is in this library
+    s_list_sel = here ? row : 0;
     lv_anim_del(&s_list_pos, NULL);
     s_list_knob_target = false;
     s_spot_row = -1;
-    s_list_playing = st.tune;
+    s_list_playing = here ? row : -1;
     memset(s_list_set, 0, s_tune_rows * sizeof(*s_list_set));   // every page starts on Single...
-    if (st.tune < s_tune_rows) {
-        s_list_set[st.tune] = st.set;                             // ...except the tune playing: how it plays now
+    if (here) {
+        s_list_set[row] = st.set;                                 // ...except the tune playing: how it plays now
     }
     list_mark_pages();
     lv_obj_set_pos(s_list, 0, 0);
     lv_obj_clear_flag(s_list, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_list);   // over the library picker
     lv_obj_update_layout(s_list);
     lv_obj_scroll_to_y(s_col, wrap_column_y(s_list_sel * PAGE_H, s_row_count, PAGE_H), LV_ANIM_OFF);
     list_restyle();
@@ -1343,7 +1518,7 @@ static void list_open(void)
     slide_from(s_list, true, FROM_TOP);
     s_list_open = true;
     s_list_input_ms = lv_tick_get();
-    ESP_LOGI(TAG, "tune list open (%u tunes)", (unsigned)st.tune_count);
+    ESP_LOGI(TAG, "tune list open (library %u: %u tunes)", (unsigned)li + 1u, (unsigned)s_tune_rows);
 }
 
 static void list_touched(void)
@@ -1372,10 +1547,12 @@ static void row_event(lv_event_t *e)
         player_status_t st;
         player_status_get(&st);
         bool set = s_list_set[i] && s_briefs[i].partner >= 0;
-        bool same = i == st.tune && set == st.set;
+        uint16_t tune = (uint16_t)(s_list_first + i);
+        bool same = tune == st.tune && set == st.set;
         if (!same) {
-            player_task_select_tune(i, set);
+            player_task_select_tune(tune, set);
         }
+        pick_close("tune chosen");
         list_close(same ? "current tune tapped" : set ? "set chosen" : "tune chosen", false);
     }
 }
@@ -1589,7 +1766,6 @@ static void home_tap(int16_t x, int16_t y)
     }
 }
 
-static void list_open(void);
 
 static void home_touch_poll(uint32_t now)
 {
@@ -1621,9 +1797,16 @@ static void home_touch_poll(uint32_t now)
         volume_mode_enter(&s_vol_mode, now);
         ESP_LOGI(TAG, "hold: turn the knob to %s for 3 s", s_knob_mode == KNOB_TURN_VOLUME ? "seek" : "set the volume");
         break;
-    case TG_SWIPE_DOWN:
-        list_open();
+    case TG_SWIPE_DOWN: {   // the tune list, or the library picker first when the card holds several
+        player_status_t st;
+        player_status_get(&st);
+        if (st.library_count > 1) {
+            pick_open();
+        } else {
+            list_open(st.library);
+        }
         break;
+    }
     case TG_SWIPE_UP:
         set_open();
         break;
@@ -1772,7 +1955,7 @@ static void controls_poll(lv_timer_t *t)
     if (tap_detector_poll(&s_taps, now) == TAP_SINGLE) {
         player_task_tap();
     }
-    if (s_spk_open || s_list_open || s_set_open) {   // a page is open: home sees no touches until one that starts there
+    if (s_spk_open || s_list_open || s_set_open || s_pick_open) {   // a page is open: home sees no touches until one that starts there
         touch_gesture_init(&s_tg);
         s_tg_skip = true;
     } else {
@@ -1803,7 +1986,8 @@ static void controls_poll(lv_timer_t *t)
     } else if (s_list_open) {
         if (page_swipe_poll(s_list, now)) {
             s_list_open = false;
-            ESP_LOGI(TAG, "tune list closed (swipe right)");
+            s_pick_input_ms = now;   // back to the picker, if it is underneath
+            ESP_LOGI(TAG, "tune list closed (swipe right)%s", s_pick_open ? ": back to the libraries" : "");
         }
         if (delta) {
             list_knob(delta);
@@ -1812,6 +1996,19 @@ static void controls_poll(lv_timer_t *t)
         list_settle_on_twin();
         if (now - s_list_input_ms >= LIST_IDLE_MS) {
             list_close("idle", true);
+            pick_close("idle");
+        }
+    } else if (s_pick_open) {
+        if (page_swipe_poll(s_pick, now)) {
+            s_pick_open = false;
+            ESP_LOGI(TAG, "library picker closed (swipe right)");
+        }
+        if (delta) {
+            pick_knob(delta);
+            s_pick_input_ms = now;
+        }
+        if (now - s_pick_input_ms >= LIST_IDLE_MS) {
+            pick_close("idle");
         }
     } else if (volume_mode_active(&s_vol_mode, now) != (s_knob_mode == KNOB_TURN_VOLUME)) {
         // volume: turning in knob mode "volume", or during the hold window in knob mode "seek"
@@ -2221,6 +2418,7 @@ void ui_start(int32_t volume)
     lv_label_set_text(s_auto_icon, "");
     lv_obj_center(s_auto_icon);
 
+    pick_build_layer();
     build_list();
     set_build();
     spk_build();

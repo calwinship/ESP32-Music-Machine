@@ -7,14 +7,14 @@
 //   ring (edge) tap  | play that speed from its start
 //   auto-play button | (bottom) next mode: Off -> Next -> Shuffle -> Repeat; the line under the time names it
 //   hold (0.4 s)     | 3 s window: the knob sets the volume (*)
-//   swipe down       | open the tune list        | (scrolls the list)        | -
+//   swipe down       | the tune list (several libraries: the library picker first) | (scrolls) | -
 //   swipe up         | open settings             | -                         | -
 //   swipe right      | -                         | back (follows the finger) | back (follows the finger)
 // (*) Settings "Turn knob: Volume" swaps these: turning sets the volume, the hold window seeks.
 // Home touches are classified by logic/touch_gesture.h (decided on release; a drag is never a tap) and logged
 // ("touch: ..."). Auto-play (not Off): when the speed playing ends, the next tune (list order or random) starts at the
 // start speed, or the same speed plays again (player_task.h). Tune list: the centred tune is shown big (icon, title,
-// sub line), tunes only. It closes after a tap on a tune, a swipe right, or LIST_IDLE_MS without input; a tap that stops a
+// sub line), one library's tunes only (the picker chooses which; swipe right there goes back to it). It closes after a tap on a tune, a swipe right, or LIST_IDLE_MS without input; a tap that stops a
 // moving list only stops it. Settings (logic/prefs.h, NVS via settings.h): Audio (opens the Audio output page: Jack |
 // Bluetooth, remembered devices, + Add device), Start speed (every tune chosen starts there), Turn knob, Brightness,
 // Storage used, firmware version.
