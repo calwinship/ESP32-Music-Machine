@@ -162,7 +162,7 @@ static bool s_on_usb = true;        // until the first battery reading: never da
 static bool s_refresh_all = true;   // ui_refresh redraws everything (boot, and waking from dark)
 static uint8_t s_autoplay;          // auto-play mode (NVS), the button at the bottom of the home screen
 static lv_obj_t *s_auto_btn, *s_auto_icon;
-static lv_obj_t *s_auto_name, *s_auto_what;   // after a tap, in place of the time and speed: the mode, what plays
+static lv_obj_t *s_auto_name;       // after a tap, in place of the time: the mode's name
 static uint32_t s_auto_changed_ms;  // ... for AUTO_HINT_MS
 #define AUTO_HINT_MS 2500
 #define AUTO_BTN_Y   134            // bottom of the column: symbol 124..144
@@ -2189,7 +2189,6 @@ static void ui_refresh(lv_timer_t *t)
         lv_obj_align(s_time, LV_ALIGN_CENTER, 0, lay.time);
         lv_obj_align(s_sub, LV_ALIGN_CENTER, 0, lay.sub);
         lv_obj_align(s_auto_name, LV_ALIGN_CENTER, 0, lay.time);
-        lv_obj_align(s_auto_what, LV_ALIGN_CENTER, 0, lay.sub);
         if (has_artist) {
             char a[TUNE_INDEX_MAX_ARTIST + 1];
             text_for_font(a, sizeof(a), st.artist);
@@ -2247,7 +2246,11 @@ static void ui_refresh(lv_timer_t *t)
                    : hold;
     bool seek_hint = s_knob_mode == KNOB_TURN_VOLUME && hold;
     bool auto_hint = !vol && !seek_hint && s_auto_changed_ms && now - s_auto_changed_ms < AUTO_HINT_MS;
-    int32_t volume_shown = vol ? s_volume : seek_hint ? -3 : auto_hint ? -10 - s_autoplay : -1;
+    int32_t volume_shown = vol ? s_volume : seek_hint ? -3 : -1;
+    if (auto_hint) {
+        static const char *const k_name[] = {"Auto-play off", "Play in order", "Shuffle", "Repeat speed"};
+        lv_label_set_text(s_auto_name, k_name[s_autoplay % AUTOPLAY_COUNT]);   // set while it shows (2.5 s)
+    }
     if (volume_shown != shown_volume || speed_changed) {
         shown_volume = volume_shown;
         if (vol) {
@@ -2256,25 +2259,6 @@ static void ui_refresh(lv_timer_t *t)
         } else if (seek_hint) {
             lv_obj_set_style_text_color(s_sub, COL_VOLUME, 0);
             lv_label_set_text(s_sub, "Turn to seek");
-        } else if (auto_hint) {
-            // The mode's name, and under it what will actually play (only the start speed of each tune).
-            static const char *const k_name[] = {"Auto-play off", "Play in order", "Shuffle", "Repeat"};
-            const char *sp = speed_pref_name(s_start_speed);
-            lv_label_set_text(s_auto_name, k_name[s_autoplay % AUTOPLAY_COUNT]);
-            switch (s_autoplay) {
-            case AUTOPLAY_NEXT:
-                lv_label_set_text_fmt(s_auto_what, "each tune at %s, one after another", sp);
-                break;
-            case AUTOPLAY_SHUFFLE:
-                lv_label_set_text_fmt(s_auto_what, "each tune at %s, in random order", sp);
-                break;
-            case AUTOPLAY_REPEAT:
-                lv_label_set_text(s_auto_what, "this speed, over and over");
-                break;
-            default:
-                lv_label_set_text(s_auto_what, "stops at the end of this tune");
-                break;
-            }
         } else {
             const char *name = speed_name(st.speed, st.speed_count);
             lv_obj_set_style_text_color(s_sub, speed_colour(st.speed, st.speed_count), 0);
@@ -2285,16 +2269,13 @@ static void ui_refresh(lv_timer_t *t)
             }
         }
     }
-    // While the auto-play hint shows, it takes the place of the time and the speed name.
-    lv_obj_t *const hint[] = {s_auto_name, s_auto_what}, *const normal[] = {s_time, s_sub};
-    for (int k = 0; k < 2; k++) {
-        if (auto_hint) {
-            lv_obj_clear_flag(hint[k], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(normal[k], LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(hint[k], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(normal[k], LV_OBJ_FLAG_HIDDEN);
-        }
+    // While the auto-play hint shows, it takes the place of the time.
+    if (auto_hint) {
+        lv_obj_clear_flag(s_auto_name, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_time, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_auto_name, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_time, LV_OBJ_FLAG_HIDDEN);
     }
     static int shown_auto = -1;
     if (first || shown_auto != s_autoplay) {   // Off: the "next" symbol, dim; else that mode's symbol in the accent
@@ -2498,11 +2479,7 @@ void ui_start(int32_t volume)
     s_time = label(s_scr, UI_FONT_TIME, COL_TEXT, 0);   // placed by ui_refresh (layout_stack)
     s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, 0);
     s_auto_name = label(s_scr, UI_FONT_TEXT, COL_ACCENT, 0);   // the auto-play hint (ui_refresh places and shows it)
-    s_auto_what = label(s_scr, UI_FONT_SMALL, COL_TEXT, 0);
-    lv_obj_set_width(s_auto_what, TITLE_W);
-    lv_label_set_long_mode(s_auto_what, LV_LABEL_LONG_DOT);
     lv_obj_add_flag(s_auto_name, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_auto_what, LV_OBJ_FLAG_HIDDEN);
     // Auto-play button (drawing only; home_tap handles its area): the mode's symbol.
     s_auto_btn = plain(s_scr);
     lv_obj_set_size(s_auto_btn, AUTO_BTN_W, 24);
