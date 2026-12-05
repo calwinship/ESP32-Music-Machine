@@ -79,3 +79,18 @@ A second board (Dad's) gets its own folder of recordings and markers:
 - `markers/scottish_tunes/<title>.txt` is optional and may only set `icon:`, `colour:` and `artist:`.
 - `./sync-tunes --library scottish_tunes` writes them to the SD card of the board that is plugged in, so check
   which board it is. `./sync-tunes` alone still writes your own tunes.
+
+## Several libraries on one board, new libraries, pictures
+
+- `./sync-tunes --library own --library scottish_tunes` puts both on one card (`own` = your tunes in
+  `recordings/` + `markers/`). The board then shows the libraries first when you swipe down. Each library's name in
+  that picker comes from `name:` in its `library.txt` (default: "My tunes", or the folder name, e.g. "Scottish
+  tunes"). A `library.txt` may hold only a `name:` (then its recordings play as they are, with marker files, like
+  yours).
+- `./sync-tunes --new-library NAME` makes `recordings/NAME/` and `markers/NAME/library.txt` (a template to edit).
+- `markers/test/` is a 3-tune test library (two of them a set) for quick checks: `./sync-tunes --library test` takes
+  about 20 s. Afterwards, sync the real library back.
+- **Pictures.** A tune shows a round picture instead of its icon if there is one: `markers/<library>/<title>.jpg`
+  (or `.png`, `.webp`; tracked in git), else the same next to the recording, else the recording's own cover art (bought
+  tracks usually have one). `./sync-tunes ... --preview-images` writes a page showing them on a mock of the screen
+  at three sizes, without touching the board. Pictures go on the SD card only.

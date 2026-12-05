@@ -18,7 +18,10 @@ in progress; factory image backed up, `docs/backups.md`).
   fatfsgen + parttool, ~2–3 min). A card without tunes is only erased with `--wipe-card`. Cache/images in `build-tunes/`
   (after each run, cache files no library uses any more are deleted; recordings never).
   `--library NAME`: another board's tunes from `recordings/NAME/` + `markers/NAME/` (Dad's board: `scottish_tunes`,
-  bought MP3s; its `library.txt` `speeds: 75 100` renders slow + full speed with Rubber Band, exact starts)
+  bought MP3s; its `library.txt` `speeds: 60 75 100` renders each speed with Rubber Band, exact starts). Repeat it for
+  several libraries on one card (`own` = recordings/ + markers/); `library.txt` `name:` = picker name.
+  `--new-library NAME` makes the folders; `--preview-images` writes a mock-screen page of the tune pictures and stops.
+  `markers/test/`: 3-tune test library (`--library test`, ~20 s) for quick board checks; sync the real one back after
 - `./mark "<title>" [--all]`: interactive (afplay): check / re-tap each play start by ear; rewrites the markers file
   (keeps icon/colour) only after the user confirms. Needs a person at the keyboard: don't run it yourself (it plays audio)
 - `. tools/idf_env.sh`: ESP-IDF shell for manual `idf.py` use
@@ -37,8 +40,10 @@ in progress; factory image backed up, `docs/backups.md`).
 ## Layout
 - `firmware/s3/main/`: app wiring and UI (thin); `player_task.c` = program (one tune, or a set of two: `logic/program.h`)
   -> per-tune lane (file + MP3 decoder; the next lane is prepared ahead) -> output (decisions live in logic);
-  `ui.c` = tune screen, timeline ring, endless paged tune list (`logic/list_wrap.h`), Shuffle page, Audio output page (Jack | Bluetooth, remembered devices,
-  search), guide, sync screen (input table in `ui.h`); `settings.c` = NVS;
+  `ui.c` = home screen (home touches: `logic/touch_gesture.h`, decided on release), timeline ring, auto-play button,
+  library picker, endless paged tune list of one library (`logic/list_wrap.h`), Settings page (swipe up), Audio output
+  page (Jack | Bluetooth, remembered devices, search), tune pictures (PSRAM cache), screen dim/dark, sync screen
+  (input table in `ui.h`); `settings.c` = NVS (`settings_u8` one-byte settings);
   `link_task.c` = USB link to sync-tunes (player mode: info + restart into sync mode; sync mode: SD writes)
 - Storage: tunes mount read-only at `/tunes` from the SD card if it holds `INDEX.BIN`, else from the `tunes` partition
 - `firmware/s3/components/bsp/`: board drivers; pins only in `include/bsp/board_pins.h`
@@ -49,7 +54,8 @@ in progress; factory image backed up, `docs/backups.md`).
   streaming; SD tunes only, 44.1 kHz); `main/esp32_link.c` + `bsp_esp32.c` = UART link (2 Mbaud, flow control);
   protocol `logic/chip_link.h` (same frames as `link.h`), ESP32 buffer `logic/audio_ring.h`
 - `firmware/s3/components/logic/`: pure C, **no ESP-IDF headers** (knob, CST816, INDEX.BIN parser, seek maths, player
-  state, controls, battery level, list wrap, `look.h` speed colours + timeline-ring geometry, `link.h` USB link frames + CRC)
+  state, controls, battery level, list wrap, `look.h` speed colours + timeline-ring geometry, `link.h` USB link frames + CRC,
+  `touch_gesture.h`, `prefs.h` settings meanings + auto-play, `screen.h` dim/dark timing)
 - `tests/host/`: tests for `logic` (incl. vendor knob equivalence; INDEX.BIN golden fixture shared with Python) and `sync_tunes.py`
 - `tools/monitor.py`: serial capture; survives USB re-enumeration; `--print-port` gives the S3 port only
 - `recordings/`: the user's `.m4a` memos (gitignored; file name = title). `recordings/not-synced/` is ignored by sync
@@ -58,7 +64,9 @@ in progress; factory image backed up, `docs/backups.md`).
   writes it automatically (user's request, 2026-11-26). Existing files: changed only by the user (`./mark` or by hand);
   **never overwrite or edit one without asking.** Format: `markers/README.md`
 - `markers/` files may also set `icon:` (name from `tools/icons.txt`), `colour: #RRGGBB` and `artist:` (default: the
-  recording's artist tag); all go into INDEX.BIN (v4 added the artist, shown under the title; firmware reads v2-v4)
+  recording's artist tag); all go into INDEX.BIN (v4 added the artist, shown under the title; v5 a library table and a
+  picture name per tune; firmware reads v2-v5). Tune pictures: `markers/<lib>/<title>.jpg|png`, else next to the
+  recording, else its cover art; made round on the Mac (LVGL RGB565 swapped, `IMAGE_SIZE` in sync_tunes.py), SD only
 - `markers/sets.txt` (git-tracked, the user's): sets of two, `Title A + Title B` per line; INDEX.BIN v3 stores each
   tune's partner (firmware still reads v2). The chosen tune plays first; section N = A play N then B play N, 300 ms
   pause between; uneven play counts keep first/last. Single | Set on a paired tune's list page; resume keeps the mode
@@ -66,6 +74,8 @@ in progress; factory image backed up, `docs/backups.md`).
   the Bluetooth sender's fixed input rate, so the board never resamples). Flash: 32 kbps (what fits), 32 kHz, jack only.
   The firmware takes the rate per tune from INDEX.BIN; tune ID = FNV-1a of the normalised title
 - `docs/backups.md`: factory S3 flash backup checksum (file in `~/esp/backups/`, outside git)
+- `docs/plan-backlog.md`: backlog plan approved 2026-12-05 (navigation, gestures, settings, INDEX v5, pictures,
+  auto-play, battery); steps 1-8 built on branch `backlog`, **not yet checked on the board**
 - `docs/recording-feasibility.md`: on-board recording vs phone upload (study 2026-12-03; recommendation: keep phone → Mac)
 
 ## Rules

@@ -30,12 +30,13 @@ with a smaller copy in its own flash as a fallback, so no phone is needed.
 | **Jump back or forward** | Turn the knob: 2 s per click; fast turns add up |
 | **Choose a speed** | Tap that speed's segment of the ring round the edge; it plays from its start |
 | **Start this speed again** | Double-tap |
-| **Volume** | Press and hold, then turn the knob (0–10, saved) |
-| **Pick a tune** | Tap ≡ at the bottom; scroll (one tune per flick) or turn the knob; tap a tune to play it; swipe right to go back |
-| **How to use** | The last page of the tune list; also shown by itself on the very first start |
+| **Volume** | Press and hold, then turn the knob (0–10, saved). Settings can swap the two: turn = volume, hold = seek |
+| **Pick a tune** | Swipe down; scroll (one tune per flick) or turn the knob; tap a tune to play it; swipe right to go back. With several libraries on the card, swipe down shows the libraries first |
+| **Auto-play** | The button at the bottom: Off, Next, Shuffle, Repeat. When on, each tune plays only its start speed, then the next (or a random one, or the same again) follows |
+| **Settings** | Swipe up: audio output (jack or Bluetooth), start speed (Slow, Medium, Fast: every tune you pick starts there), knob, brightness, storage used |
 | **Picks up where you left off** | After power-off, the same tune at the same place, paused |
-| **Battery** | Small icon at the top while on battery; hidden on USB |
-| **Themes** | Every tune has its own icon and colour (set in its `markers/` file) |
+| **Battery** | Small icon at the top while on battery; hidden on USB. The screen dims after 20 s and goes dark after 1 min of playing (2 min paused); a touch or knob click wakes it |
+| **Themes** | Every tune has its own icon and colour (set in its `markers/` file), or a round picture: its cover art, or `markers/<library>/<title>.jpg` |
 | **Irish spelling** | Titles keep their fadas: *Nóra Chríonna* |
 
 The board's other chip (an ESP32 running Waveshare's factory firmware) is left alone.
@@ -238,6 +239,7 @@ Drivers stay thin, and `main/` wires the two together.
 | `app_main` | Loads settings, starts the screen, mounts the tunes, starts the player and the UI |
 | `player_task_start` | Opens `INDEX.BIN`, then resumes the saved tune (paused) or plays the first one |
 | `player_task_tap / _seek / _play_speed / _restart_speed / _select_tune` | Commands to the player; safe from any task |
+| `player_task_set_start_speed / _set_autoplay` | Settings the player follows: where a chosen tune starts, what follows its end |
 | `player_status_get` | A consistent snapshot for the screen: tune, time, speed, progress, state |
 | `player_tune_brief` | Title, colour, icon, length and number of speeds of any tune (for the list) |
 | `ui_start` | Builds the tune screen, timeline ring and tune list, and routes touch and knob |
@@ -268,6 +270,10 @@ Drivers stay thin, and `main/` wires the two together.
 | `tap_detector_*` | Tells a single tap from a double-tap |
 | `volume_*` | Volume steps (3 dB each) and the 3 s volume mode |
 | `resume_should_save` | Decides when the resume point is worth a flash write |
+| `touch_gesture_update` | Tap, hold or swipe, decided on release (a drag is never a tap); home screen input |
+| `speed_pref_section`, `autoplay_next_tune`, `storage_used_percent` | Settings: start speed, what auto-play plays next, storage used (`prefs.h`) |
+| `screen_state`, `screen_duty` | When the screen dims and goes dark |
+| `tune_index_library*`, `tune_index_find_in` | Libraries in `INDEX.BIN` v5 (several on one card) |
 | `fade_ramp_to_zero`, `fade_in` | The click-free fades around jumps |
 | `battery_update` | Voltage → battery level, smoothing and "plugged in" |
 | `speed_rgb`, `timeline_*`, `angle_d10`, `ring_hit` | Speed colours; the timeline ring's segments, played part and which segment a tap hits |
