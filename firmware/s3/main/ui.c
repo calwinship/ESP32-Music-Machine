@@ -16,6 +16,7 @@
 #include "logic/list_wrap.h"
 #include "logic/look.h"
 #include "logic/swipe_back.h"
+#include "logic/touch_gesture.h"
 #include "player_task.h"
 #include "settings.h"
 #include "ui_fonts.h"
@@ -91,8 +92,6 @@ static uint8_t s_tl_count;
 static int32_t s_tl_a0[TUNE_INDEX_MAX_MARKERS], s_tl_a1[TUNE_INDEX_MAX_MARKERS];
 static uint32_t s_tl_bounds[TUNE_INDEX_MAX_MARKERS + 1];
 static int16_t s_tl_shown_end[TUNE_INDEX_MAX_MARKERS];
-static bool s_tl_gesture;           // this touch on the ring became a swipe: not a tap
-static lv_obj_t *s_list_btn;
 static lv_obj_t *s_batt, *s_batt_fill;
 static battery_t s_battery;
 
@@ -116,7 +115,6 @@ static bool s_list_knob_target;     // the knob is animating the list to s_list_
 static int32_t s_list_pos;          // knob: unwrapped position in px (row r at r * PAGE_H; goes past the ends)
 static int32_t s_list_target;       // knob: unwrapped row it is animating to
 static bool s_press_while_moving;   // this touch landed on a moving list: it stops it, it doesn't choose
-static bool s_list_gesture;         // this touch on the list became a swipe: not a tap
 
 static lv_obj_t *s_spk, *s_spk_main, *s_spk_scan;              // Audio output page and its two views
 static lv_obj_t *s_spk_seg[2], *s_spk_note, *s_spk_jack;         // main view: Jack | Bluetooth, link down, jack info
@@ -142,7 +140,9 @@ static resume_saver_t s_saver;
 static int32_t s_volume;
 static bool s_volume_dirty;
 static uint32_t s_volume_changed_ms;
-static bool s_gesture_this_press;
+static touch_gesture_t s_tg;         // home screen touches (logic/touch_gesture.h)
+static bool s_tg_skip;              // the touch now held began on another page: ignore it until released
+static swipe_back_t s_page_swipe;   // tune list: swipe right to go back
 static player_status_t s_shown;
 static bool s_revealed;
 static uint32_t s_start_ms;
@@ -189,26 +189,16 @@ static lv_obj_t *line(lv_obj_t *parent, const lv_point_t *pts, uint16_t n, lv_co
     return l;
 }
 
-static const lv_point_t k_bar[] = {{0, 0}, {22, 0}};       // one bar of the "three lines" list icon
-static const lv_point_t k_bar_big[] = {{0, 0}, {32, 0}};   // the home screen's list button
-
-static lv_obj_t *list_icon(lv_obj_t *parent, lv_color_t c, lv_align_t align, lv_coord_t x, lv_coord_t y, bool big)
-{
-    lv_obj_t *box = plain(parent);
-    lv_obj_set_size(box, big ? 36 : 24, big ? 28 : 18);
-    lv_obj_align(box, align, x, y);
-    for (int i = -1; i <= 1; i++) {
-        line(box, big ? k_bar_big : k_bar, 2, big ? 4 : 2, c, LV_ALIGN_CENTER, 0, (lv_coord_t)(i * (big ? 10 : 7)));
-    }
-    return box;
-}
-
 static void anim_opa_cb(void *obj, int32_t v) { lv_obj_set_style_opa((lv_obj_t *)obj, (lv_opa_t)v, 0); }
 static void anim_x_cb(void *obj, int32_t v) { lv_obj_set_x((lv_obj_t *)obj, (lv_coord_t)v); }
 static void hide_when_done(lv_anim_t *a) { lv_obj_add_flag((lv_obj_t *)a->var, LV_OBJ_FLAG_HIDDEN); }
 
-// Slide a full-screen layer in from the right (or back out to the right), fading.
-static void slide(lv_obj_t *layer, bool in)
+static void anim_y_cb(void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, (lv_coord_t)v); }
+
+// Slide a full-screen layer in (or back out), fading: from the right, or (from_top) down from above / (from_bottom)
+// up from below, following the swipe that opened it.
+typedef enum { FROM_RIGHT, FROM_TOP, FROM_BOTTOM } slide_from_t;
+static void slide_from(lv_obj_t *layer, bool in, slide_from_t from)
 {
     lv_anim_t a;
     lv_anim_init(&a);
@@ -221,11 +211,14 @@ static void slide(lv_obj_t *layer, bool in)
         lv_anim_set_ready_cb(&a, hide_when_done);
     }
     lv_anim_start(&a);
-    lv_anim_set_exec_cb(&a, anim_x_cb);
-    lv_anim_set_values(&a, in ? 60 : 0, in ? 0 : 60);
+    lv_coord_t d = from == FROM_TOP ? -60 : 60;
+    lv_anim_set_exec_cb(&a, from == FROM_RIGHT ? anim_x_cb : anim_y_cb);
+    lv_anim_set_values(&a, in ? d : 0, in ? 0 : d);
     lv_anim_set_ready_cb(&a, NULL);
     lv_anim_start(&a);
 }
+
+static void slide(lv_obj_t *layer, bool in) { slide_from(layer, in, FROM_RIGHT); }
 
 // ---- Audio output page ----------------------------------------------------------------------------------------
 // A settings page (menu colour), opened from the tune list ("Audio output"). Main view, top to bottom: Back; a two-way
@@ -996,11 +989,13 @@ static void list_open(void)
     }
     list_mark_pages();
     list_mark_speaker();
+    lv_obj_set_pos(s_list, 0, 0);
     lv_obj_clear_flag(s_list, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(s_list);
     lv_obj_scroll_to_y(s_col, wrap_column_y(s_list_sel * PAGE_H, s_row_count, PAGE_H), LV_ANIM_OFF);
     list_restyle();
-    slide(s_list, true);
+    swipe_back_init(&s_page_swipe);
+    slide_from(s_list, true, FROM_TOP);
     s_list_open = true;
     s_list_input_ms = lv_tick_get();
     ESP_LOGI(TAG, "tune list open (%u tunes)", (unsigned)st.tune_count);
@@ -1015,7 +1010,6 @@ static void list_touched(void)
         lv_obj_scroll_to_y(s_col, (y + PAGE_H / 2) / PAGE_H * PAGE_H, LV_ANIM_ON);
     }
     s_list_knob_target = false;
-    s_list_gesture = false;
     s_press_while_moving = lv_tick_get() - s_list_scroll_ms < LIST_MOVING_MS;
 }
 
@@ -1025,9 +1019,6 @@ static void row_event(lv_event_t *e)
     if (code == LV_EVENT_PRESSED) {
         list_touched();
     } else if (code == LV_EVENT_CLICKED && s_list_open) {   // LVGL sends no click after a drag that scrolled
-        if (s_list_gesture) {
-            return;   // a sideways swipe: only a right swipe means something (back)
-        }
         if (s_press_while_moving) {
             ESP_LOGI(TAG, "tap stopped the list");
             return;
@@ -1099,55 +1090,11 @@ static void col_event(lv_event_t *e)
     }
 }
 
-static void list_event(lv_event_t *e)
-{
-    if (lv_event_get_code(e) == LV_EVENT_GESTURE && s_list_open) {
-        s_list_gesture = true;
-        if (lv_indev_get_gesture_dir(lv_indev_get_act()) == LV_DIR_RIGHT) {
-            list_close("swipe right", true);
-        }
-    }
-}
-
 // ---- timeline ring ------------------------------------------------------------------------------------------
 // The whole tune once round the edge, starting at the top: one segment per speed, its length in proportion to the
 // speed's duration, in the speed's colour; the played part bright, the rest dim (logic/look.h timeline_*).
 // Tapping a segment plays that speed from its start.
 static uint16_t deg(int32_t d10) { return (uint16_t)(((d10 + 5) / 10) % 360); }
-
-static void timeline_event(lv_event_t *e)
-{
-    switch (lv_event_get_code(e)) {
-    case LV_EVENT_HIT_TEST: {   // only the band round the edge; inside it is the main screen
-        lv_hit_test_info_t *info = lv_event_get_param(e);
-        info->res = ring_hit(info->point->x - BSP_LCD_H_RES / 2, info->point->y - BSP_LCD_V_RES / 2, TL_TOUCH_IN,
-                             TL_TOUCH_OUT);
-        break;
-    }
-    case LV_EVENT_PRESSED:
-        s_tl_gesture = false;
-        break;
-    case LV_EVENT_GESTURE:
-        s_tl_gesture = true;
-        break;
-    case LV_EVENT_CLICKED: {
-        lv_indev_t *indev = lv_indev_get_act();
-        if (s_tl_gesture || s_list_open || !indev || s_tl_count == 0) {
-            break;
-        }
-        lv_point_t p;
-        lv_indev_get_point(indev, &p);
-        int32_t a = angle_d10(p.x - BSP_LCD_H_RES / 2, p.y - BSP_LCD_V_RES / 2);
-        uint8_t to = timeline_segment_at(a, s_tl_count, s_tl_a0, s_tl_a1);
-        ESP_LOGI(TAG, "ring tapped at %d deg: speed %u of %u", (int)(((a % 3600) + 3600) % 3600 / 10),
-                 (unsigned)to + 1u, (unsigned)s_tl_count);
-        player_task_play_speed(to);
-        break;
-    }
-    default:
-        break;
-    }
-}
 
 static void timeline_build(const player_status_t *st)
 {
@@ -1287,42 +1234,108 @@ static void title_check_fit(uint16_t tunes)
 }
 
 // ---- main screen input --------------------------------------------------------------------------------------
-static void screen_event(lv_event_t *e)
+// Every touch on the home screen goes through logic/touch_gesture.h (decided on release; see docs/plan-backlog.md
+// §2), not LVGL's click/gesture events. Each one is logged, so the thresholds can be checked against real touches.
+static void home_tap(int16_t x, int16_t y)
 {
-    // Only touches on the main screen itself: not ones bubbling up from the list, the scale or a button.
-    if (s_list_open || s_spk_open || lv_event_get_target(e) != s_scr) {
+    int32_t dx = x - BSP_LCD_H_RES / 2, dy = y - BSP_LCD_V_RES / 2;
+    if (s_tl_count && ring_hit(dx, dy, TL_TOUCH_IN, TL_TOUCH_OUT)) {   // the band round the edge: a speed
+        int32_t a = angle_d10(dx, dy);
+        uint8_t to = timeline_segment_at(a, s_tl_count, s_tl_a0, s_tl_a1);
+        ESP_LOGI(TAG, "ring tapped at %d deg: speed %u of %u", (int)(((a % 3600) + 3600) % 3600 / 10),
+                 (unsigned)to + 1u, (unsigned)s_tl_count);
+        player_task_play_speed(to);
         return;
     }
-    switch (lv_event_get_code(e)) {
-    case LV_EVENT_PRESSED:
-        s_gesture_this_press = false;
+    if (tap_detector_tap(&s_taps, lv_tick_get()) == TAP_DOUBLE) {   // single taps: controls_poll, after the wait
+        ESP_LOGI(TAG, "double-tap: restart speed");
+        player_task_restart_speed();
+    }
+}
+
+static void list_open(void);
+
+static void home_touch_poll(uint32_t now)
+{
+    lv_indev_t *indev = lv_indev_get_next(NULL);   // the touch panel (the knob is not an LVGL input)
+    if (!indev) {
+        return;
+    }
+    bool pressed = indev->proc.state == LV_INDEV_STATE_PRESSED;
+    lv_point_t p = indev->proc.types.pointer.act_point;
+    if (s_tg_skip) {   // a touch that started on a page that has closed since: wait for its release
+        s_tg_skip = pressed;
+        return;
+    }
+    tg_event_t e = touch_gesture_update(&s_tg, pressed, p.x, p.y, now);
+    if (e == TG_NONE || e == TG_PRESS) {
+        return;
+    }
+    if (e == TG_DRAG) {
+        lv_indev_wait_release(indev);   // a drag is never a click on anything underneath
+        return;
+    }
+    ESP_LOGI(TAG, "touch: %s at (%d, %d), dx %d, dy %d, %u ms, v %d/%d px/s", tg_event_name(e), s_tg.x0, s_tg.y0,
+             s_tg.x - s_tg.x0, s_tg.y - s_tg.y0, (unsigned)(s_tg.t_last - s_tg.t0), (int)s_tg.vx, (int)s_tg.vy);
+    switch (e) {
+    case TG_TAP:
+        home_tap(s_tg.x0, s_tg.y0);
         break;
-    case LV_EVENT_GESTURE:
-        // Swipes do nothing on the main screen, but a swipe must not count as a tap (play/pause) either.
-        s_gesture_this_press = true;
+    case TG_LONG:
+        volume_mode_enter(&s_vol_mode, now);
+        ESP_LOGI(TAG, "volume mode (volume %d): turn the knob", (int)s_volume);
         break;
-    case LV_EVENT_SHORT_CLICKED:   // not sent after a long press
-        if (!s_gesture_this_press && tap_detector_tap(&s_taps, lv_tick_get()) == TAP_DOUBLE) {
-            ESP_LOGI(TAG, "double-tap: restart speed");
-            player_task_restart_speed();
-        }
+    case TG_SWIPE_DOWN:
+        list_open();
         break;
-    case LV_EVENT_LONG_PRESSED:
-        if (!s_gesture_this_press) {
-            volume_mode_enter(&s_vol_mode, lv_tick_get());
-            ESP_LOGI(TAG, "volume mode (volume %d): turn the knob", (int)s_volume);
-        }
-        break;
-    default:
+    default:   // swipe up, left, right: nothing yet; cancel: nothing
         break;
     }
 }
 
-static void list_button_event(lv_event_t *e)
+// ---- pages: swipe right to go back (the page follows the finger, logic/swipe_back.h) ---------------------------
+static void page_swipe_done(lv_anim_t *a)
 {
-    if (lv_event_get_code(e) == LV_EVENT_CLICKED && !s_list_open && !s_spk_open) {
-        list_open();
+    lv_obj_t *layer = (lv_obj_t *)a->var;
+    if (lv_obj_get_x_aligned(layer) >= BSP_LCD_H_RES) {   // it went: reset it for next time
+        lv_obj_add_flag(layer, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_x(layer, 0);
     }
+}
+
+// True once the page has gone back (it then slides out by itself).
+static bool page_swipe_poll(lv_obj_t *layer, uint32_t now)
+{
+    lv_indev_t *indev = lv_indev_get_next(NULL);
+    if (!indev) {
+        return false;
+    }
+    bool pressed = indev->proc.state == LV_INDEV_STATE_PRESSED;
+    lv_point_t p = indev->proc.types.pointer.act_point;
+    swipe_back_event_t ev = swipe_back_update(&s_page_swipe, pressed, p.x, p.y, now);
+    if (ev == SWIPE_BACK_IDLE) {
+        return false;
+    }
+    if (ev == SWIPE_BACK_STARTED) {
+        lv_indev_wait_release(indev);   // this touch is a swipe now: no tap, no scroll
+        lv_anim_del(layer, NULL);
+        lv_obj_set_style_opa(layer, LV_OPA_COVER, 0);
+        lv_obj_set_y(layer, 0);
+    }
+    if (ev == SWIPE_BACK_STARTED || ev == SWIPE_BACK_DRAGGING) {
+        lv_obj_set_x(layer, (lv_coord_t)s_page_swipe.offset);
+        return false;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, layer);
+    lv_anim_set_time(&a, 180);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, anim_x_cb);
+    lv_anim_set_values(&a, lv_obj_get_x_aligned(layer), ev == SWIPE_BACK_GO ? BSP_LCD_H_RES : 0);
+    lv_anim_set_ready_cb(&a, page_swipe_done);
+    lv_anim_start(&a);
+    return ev == SWIPE_BACK_GO;
 }
 
 // ---- tune list: knob and wrap -----------------------------------------------------------------------------------
@@ -1384,12 +1397,22 @@ static void controls_poll(lv_timer_t *t)
     if (tap_detector_poll(&s_taps, now) == TAP_SINGLE) {
         player_task_tap();
     }
+    if (s_spk_open || s_list_open) {   // a page is open: home sees no touches until one that starts there
+        touch_gesture_init(&s_tg);
+        s_tg_skip = true;
+    } else {
+        home_touch_poll(now);
+    }
     if (s_spk_open) {
         spk_swipe_poll(now);
         if (delta) {
             spk_knob(delta);
         }
     } else if (s_list_open) {
+        if (page_swipe_poll(s_list, now)) {
+            s_list_open = false;
+            ESP_LOGI(TAG, "tune list closed (swipe right)");
+        }
         if (delta) {
             list_knob(delta);
             s_list_input_ms = now;
@@ -1514,13 +1537,6 @@ static void ui_refresh(lv_timer_t *t)
         timeline_build(&st);
     }
     timeline_show(st.speed, st.elapsed_ms);
-    if (first || st.tune_count != s_shown.tune_count) {
-        if (st.tune_count > 0) {
-            lv_obj_clear_flag(s_list_btn, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_list_btn, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
 
     // The line under the time: the current speed's name in its colour, or the volume while setting it.
     bool vol = volume_mode_active(&s_vol_mode, now);
@@ -1616,12 +1632,10 @@ static void build_battery(void)
 
 static void build_timeline(void)
 {
-    // A full-screen layer whose hit test only accepts the band round the edge (timeline_event LV_EVENT_HIT_TEST).
+    // A full-screen layer for the ring (not clickable: taps on the band round the edge come from home_tap).
     s_tl = plain(s_scr);
     lv_obj_set_size(s_tl, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_center(s_tl);
-    lv_obj_add_flag(s_tl, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_ADV_HITTEST);
-    lv_obj_add_event_cb(s_tl, timeline_event, LV_EVENT_ALL, NULL);
     for (uint8_t i = 0; i < TUNE_INDEX_MAX_MARKERS; i++) {
         lv_obj_t *a = lv_arc_create(s_tl);
         lv_obj_set_size(a, BSP_LCD_H_RES - 8, BSP_LCD_V_RES - 8);   // where the old ring was: 170..176 px
@@ -1673,7 +1687,6 @@ static void build_list(void)
     lv_obj_set_style_bg_color(s_list, COL_BG, 0);
     lv_obj_set_style_bg_opa(s_list, LV_OPA_COVER, 0);
     lv_obj_clear_flag(s_list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(s_list, list_event, LV_EVENT_GESTURE, NULL);
 
     s_list_arc = ring(s_list);
 
@@ -1707,8 +1720,7 @@ void ui_start(int32_t volume)
     }
     s_scr = lv_scr_act();
     lv_obj_set_style_bg_color(s_scr, COL_BG, 0);
-    lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);   // so a swipe is a gesture, not a scroll
-    lv_obj_add_event_cb(s_scr, screen_event, LV_EVENT_ALL, NULL);
+    lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);   // touches on it: home_touch_poll
 
     // Pure black; the timeline ring round the edge.
     build_timeline();
@@ -1724,18 +1736,6 @@ void ui_start(int32_t volume)
     lv_obj_add_flag(s_artist, LV_OBJ_FLAG_HIDDEN);
     s_time = label(s_scr, UI_FONT_TIME, COL_TEXT, TIME_Y);
     s_sub = label(s_scr, UI_FONT_SMALL, COL_DIM, SUB_Y);
-
-    // Tune list button at the bottom: three lines, no background; dims while pressed. Touch area 104 x 60 (was
-    // 64 x 48: too small, user 2026-11-26), 88..148 from the centre: below the speed name (SUB_Y), and only its
-    // corners reach the ring's touch band (TL_TOUCH_IN 146), so taps on the bottom of the ring still choose a speed.
-    s_list_btn = lv_obj_create(s_scr);
-    lv_obj_remove_style_all(s_list_btn);
-    lv_obj_set_size(s_list_btn, 104, 60);
-    lv_obj_align(s_list_btn, LV_ALIGN_CENTER, 0, 118);
-    lv_obj_clear_flag(s_list_btn, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_opa(s_list_btn, LV_OPA_40, LV_STATE_PRESSED);
-    list_icon(s_list_btn, COL_DIM, LV_ALIGN_CENTER, 0, 0, true);
-    lv_obj_add_event_cb(s_list_btn, list_button_event, LV_EVENT_CLICKED, NULL);
 
     build_list();
     spk_build();
