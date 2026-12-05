@@ -1830,7 +1830,21 @@ static void home_touch_poll(uint32_t now)
     case TG_SWIPE_UP:
         set_open();
         break;
-    default:   // swipe left, right: nothing; cancel: nothing
+    case TG_SWIPE_LEFT:    // next tune (like a music player: the next one comes in from the right)
+    case TG_SWIPE_RIGHT: { // previous tune; both within the library, wrapping, at the start speed, as single tunes
+        player_status_t st;
+        player_status_get(&st);
+        if (st.lib_count > 1 && st.tune >= st.lib_first && st.tune - st.lib_first < st.lib_count) {
+            uint16_t in = (uint16_t)(st.tune - st.lib_first);
+            uint16_t to = e == TG_SWIPE_LEFT ? (uint16_t)((in + 1u) % st.lib_count)
+                                             : (uint16_t)((in + st.lib_count - 1u) % st.lib_count);
+            ESP_LOGI(TAG, "%s: tune %u -> %u", e == TG_SWIPE_LEFT ? "next" : "previous", (unsigned)st.tune + 1u,
+                     (unsigned)(st.lib_first + to) + 1u);
+            player_task_select_tune((uint16_t)(st.lib_first + to), false);
+        }
+        break;
+    }
+    default:   // cancel: nothing
         break;
     }
 }

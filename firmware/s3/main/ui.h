@@ -9,7 +9,7 @@
 //   hold (0.4 s)     | 3 s window: the knob sets the volume (*)
 //   swipe down       | the tune list (several libraries: the library picker first) | (scrolls) | -
 //   swipe up         | open settings             | -                         | -
-//   swipe right      | -                         | back (follows the finger) | back (follows the finger)
+//   swipe left/right | next / previous tune      | right: back (follows the finger) | right: back
 // (*) Settings "Turn knob: Volume" swaps these: turning sets the volume, the hold window seeks.
 // Home touches are classified by logic/touch_gesture.h (decided on release; a drag is never a tap) and logged
 // ("touch: ..."). Auto-play (not Off): when the speed playing ends, the next tune (list order or random) starts at the
